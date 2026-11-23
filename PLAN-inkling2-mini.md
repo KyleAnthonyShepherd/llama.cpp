@@ -1,0 +1,104 @@
+# PLAN - Inkling 2 Mini on opt-llama (November 2026)
+
+Started 2026-11-22. Worktree `I:\Kyle_Shepherd\opt-llama-inkling`, branch `inkling2-mini` from master e198af39c. Build dir `build-cuda` in the worktree (laptop flags, sm_86). The main folder, its `build-cuda` and Kyle's running server are not touched.
+
+## 1. The model
+
+`thinkingmachines/Inkling-2-Mini`, released 2026-11-20, Apache 2.0. Text + image in, text out.
+
+- 26.4B total, 3.4B active per token (8 of 128 experts, no shared expert, expert FFN 1152). Hidden 2304, vocab 201,024 (200,058 used), final logit softcap 30.
+- **Looped**: 24 stored layers in 4 blocks of 6. Layers 6-17 (the two middle blocks) run 3 times with the same weights, so a token passes 48 layer visits. A low-rank gate (rank 64) mixes the previous pass into each loop layer. About 5.4B effective active params per token.
+- Attention: GQA 24 q / 8 kv heads, head dim 128. 20 local layers (window 1024), 4 global layers (5, 11, 17, 23). No RoPE on the main model: a learned relative-position bias (d_rel 16, extent 1024) with L2 clips, attention sinks, short convs (kernel 4) on K, V and the attention / MLP outputs, attention residuals across each block of 6.
+- Vision: ViT, 23 layers, hidden 1024, patch 20, 2x2 merge, CLS token, learned pos embd + 2D RoPE.
+- MTP / "DSpark" block drafter: 3 layers, shipped separately (`mtp.safetensors`).
+- Chat template: `<|message_user|>` / `<|message_model|>` / `<|content_thinking|>` blocks, tool calls as `<|content_invoke_tool_json|>`, reasoning effort as a system line "Thinking effort level: N" (default 0.9 = high).
+- Recommended sampling: temp 1.0, top-p 1.0, top-k 0, min-p 0. The card warns about long reasoning loops: set output token limits.
+
+## 2. Native checkpoint vs GGUF sizes
+
+- Native HF repo: **20.2 GB** (19.5 GB main shard + 0.64 GB MTP). The routed experts are **NVFP4** (4-bit E2M1, one FP8 E4M3 scale per 16 weights, plus a per-tensor FP32 scale: ~4.5 bits per weight) in layers 0-19 and **MXFP8** (8-bit E4M3, one E8M0 scale per 32 weights: ~8.25 bits) in layers 20-23. Everything else stays BF16: embeddings and LM head (2 x 201k x 2304), attention projections, router, convs, norms, the vision encoder.
+- Unsloth GGUFs (`unsloth/Inkling-2-Mini-GGUF`): UD-IQ1_S 7.76, IQ1_M 8.02, IQ2_XXS 8.49, Q2_K_XL 9.14, IQ3_XXS 11.7, Q3_K_XL 13.6, IQ4_XS 15.7, Q4_K_M 16.6, **Q4_K_XL 17.6**, Q8_K_XL 22.9 GB. mmproj 0.64 GB (F16/BF16), DSpark drafter Q8_0 0.40 GB.
+- UD-Q8_K_XL (22.9 GB) is bigger than native because it keeps the NVFP4 experts as they are and upcasts the MXFP8 experts to BF16 (unsloth: KLD 0 vs native). It is the reference the other quants are measured against.
+- UD-Q4_K_XL is smaller than Q8 but not smaller than native: the 4-bit experts become ~4.5-bit k-quants (no gain over NVFP4), the MXFP8 layers go to Q8_0, and the BF16 parts (embeddings, attention) are requantized. KLD 0.0107, top-1 98.0%.
+- Root GGUFs use unsloth's earlier looped tensor layout (their fork only). `Mainline_Support/` has the same bytes with upstream's `inkling2_loop` names (rename `.gguf_file` to `.gguf`). We use `Mainline_Support`.
+
+## 3. Upstream vs unsloth fork
+
+- **Upstream** (ggml-org) has it all since 2026-11-21: #32217 (Inkling 2 text + vision), #32294 / #32381 (chat parser, image placement), #32429 (attention mask), #32657 (gate_up scales), **#32694 (Inkling 2 Mini, `inkling2_loop`)**, **#32704 (loop slots share after the scale pass: without it, perplexity ~130 instead of 7.65)**, #32799 (tokenizer ignore_merges), #32807 (partial expert copy off for looped layers with `--n-cpu-moe`).
+- **unsloth/llama.cpp** master is CI config only: its builds are an upstream tag plus a list of pinned PRs (`scripts/unsloth/pr-set.json`). The Inkling ones on top of upstream:
+  - #395: also load their earlier looped layout (the root GGUFs). Not needed with `Mainline_Support` files.
+  - #396: device placement by the layers that hold weights, host weight views per visit (and their scales; without it `--cpu-moe` gave KLD 2.96 on their build).
+  - #385: chunk the dense relative-bias attention over query rows (memory).
+  - #378 / #386: banded attention for the relative bias (CUDA kernels, quantized K/V), 4-5k lines.
+  - #405 (= ggml-org#32218, open): DSpark block drafting.
+  - #400, #401, #402: CUDA speedups (short rows in mul_mat_vec_f, fused row L2 clip, fused SiTU gate).
+- So "unsloth runs it better" means faster kernels and the DSpark drafter, not different maths: unsloth's own numbers put mainline UD-Q8_K_XL at PPL 7.653 vs 7.651 on their build (KLD 0.0006).
+
+## 4. What this branch does
+
+1. Cherry-pick the upstream commits above (not a full upstream sync: upstream moved the web UI from `tools/ui` to `ui/apps/chat` since our 11-06 base, 62 files conflict).
+   - Skipped #32669 (`.scale` tensors applied in `build_lora_mm`, touches all models): Inkling passes its scales by hand without it.
+   - The vision part of #32217 / #32294 targets upstream's new mtmd file split (`mtmd-model.cpp`, `mtmd-subcontext.cpp`, ...). Ported by hand into our `clip.cpp` / `clip-impl.h` / `clip-model.h` (same code, `clip_` names).
+2. Fork fix: **`-epf` prefetch with shared weights**. The scheduler uploads a host weight once per graph and the later splits read the same device copy. The prefetch points that copy at a slot only for its own split, so the loop's passes 2 and 3 would read an unfilled buffer. A weight whose copy a later split also reads is no longer prefetched (`ggml_backend_sched_compute_splits`).
+3. Checked, no change needed: the hot store finds expert tensors by `blk.N` name, so only the 24 physical layers get slots; the tier memo is keyed by router selection, so the three visits are safe.
+4. Fork fix: the router picks of the loop visits (cache slots 24-47) were recorded under their slot index, which has no hot store slots, so the hot set followed pass 1 only and the hit-rate log counted passes 2-3 as misses. `build_moe_ffn` now records them under the first layer with the same router tensor.
+5. unsloth CUDA PRs taken as working-tree changes: #400 (mul_mat_vec_f packs short rows), #401 (fused row L2 clip), #402 (fused SiTU gate). The binaries before them are in `build-cuda/bin/Release-base` for A/B runs.
+
+6. Also needed once the model loaded:
+   - `graph_max_nodes`: `LLM_ARCH_INKLING2_LOOP` added next to `INKLING2` (upstream moved this to a per-model `graph_nodes_per_tensor()`; without it the graph context overflowed).
+   - unsloth #396 (d96a8345a, applied by hand): device placement counts the layers that hold weights, and **the later visits of a shared host weight get views of it**. Without it the scheduler keeps one device copy per expert tensor for the whole graph, so with `-cmoe` the 12 loop layers' copies (~570 MB each) are alive at once: a 6.6 GB compute buffer at `-ub 128`. With it: 829 MiB at `-c 2048 -ub 512`. Its second commit (scales for the views) is for #32669's scale lookup, which we did not take.
+   - The hot store tier looks weights up by tensor: `tier_key()` maps a whole-tensor view to its source, so the views of passes 2-3 still use the hot slots.
+7. Vision ported by hand (see 4.1); `parsers.h` keeps the gemma4 workaround declaration that the first conflict resolution dropped.
+
+## 5. Checks (2026-11-22, laptop, UD-Q4_K_XL from `Mainline_Support`)
+
+- test-backend-ops CUDA0: FLASH_ATTN_EXT 4144/4144 (incl. upstream's per-head mask cases), MUL_MAT_ID 1251/1251, MUL_MAT 2617/2617, SSM_CONV, GET_ROWS, SOFT_MAX, SITU_FUSE 3/3, CLIP_ROWS_FUSE 18/18.
+- Perplexity on `docs/*.md` (c 2048, 4 chunks): `-ehs 0 -epf 0` 3.6767, `-epf 2` 3.6767 (same, 17.2 vs 20.4 s per pass), `-ub 32` 3.6679 (ubatch noise). 8 chunks: 3.1010. Not ~130, so #32704 is in.
+- Chat: reasoning split into `reasoning_content`, `reasoning_effort` kwarg works, coherent text.
+- Vision: `tools/mtmd/test-1.jpeg` read correctly (NYT 1969 front page, the headline and edition lines), 238 prompt tokens, encode 166 ms.
+- **Default fit is wrong for this model**: with `-ehs -1` the fit sees a 3.2 GB prompt compute buffer (2 prefetch slots of 722 MB, the largest expert tensor being a Q8_0 gate_up of layers 20-23, plus the dense relative bias) and puts no layer, or only 15, on the GPU: 5.2 t/s.
+- Best laptop flags so far: `-c 16384 -ngl 99 -cmoe -ehs 16..20 -epf 1 -ub 512 -ubg 16 -fit off -t 8`:
+
+| config | gen t/s (700 tok) |
+|---|---|
+| fit, `-ehs -1 -epf 2 -ubg 512` (dense on CPU) | 5.2 |
+| all dense on GPU, `-ehs 2`, `-t 6` | 8.7 |
+| `-ehs 8` | 10.6-11.2 |
+| `-ehs 16` | 11.8-13.4 |
+| `-ehs 20` | 13.3-13.9 |
+| `-ehs 16`, CUDA without #400-402 | 11.4-12.5 |
+| `-ehs 2`, `-t 4` / `-t 8` | 8.3-8.6 / 10.2-10.7 |
+
+- Long prompt (~9k tokens, `-ehs 20`): 85 t/s prompt; the prompt buffer needed 2541 MiB, so all 20 hot slots were lent to it and regrown after.
+
+## 7. Bandwidth vs Qwen3.6-35B-A3B, quants, profile (2026-11-23)
+
+Read from the GGUFs (`toolbag` scratch scripts, unsloth Qwen3.6-35B-A3B MTP UD-Q4_K_S vs Inkling UD-Q4_K_XL):
+
+| | Qwen3.6-35B-A3B | Inkling 2 Mini | ratio |
+|---|---|---|---|
+| routed expert | 3 x 2048 x 512 = 3.15M params, 1.77 MB | 3 x 2304 x 1152 = 7.96M, 4.48 MB (NVFP4), 8.46 MB (Q8_0, layers 20-23) | 2.53x params |
+| MoE layer visits / token | 40 (+1 MTP) | 48 (24 + 2 x 12 loop) | 1.2x |
+| bits / weight (experts) | 4.54 (Q4_K + some Q6_K) | 4.83 (NVFP4 4.5 + Q8_0 tail) | 1.06x |
+| routed expert bytes / token | 0.587 GB | 1.847 GB | 3.15x |
+| shared expert / token | 0.137 GB (on GPU) | none | |
+
+Unsloth quants, routed expert bytes per token (visits counted), all from the `Mainline_Support` headers: IQ1_S 0.86 GB, IQ1_M 0.90, IQ2_XXS 0.94, Q2_K_XL 1.03, IQ3_XXS 1.30, Q3_K_XL 1.61, IQ4_XS 1.74, Q4_K_M 1.78, Q4_K_XL 1.85, Q8_K_XL 2.09. IQ4_XS / Q4_K_M / Q4_K_XL keep native NVFP4 for layers 0-19 and differ in layers 20-23 and the dense parts; IQ3_XXS and below replace NVFP4 with IQ2/IQ3/Q2_0 in many layers.
+
+Decode profile (Nsight, `-ehs 16`, 13 t/s, ~77 ms per token): CPU expert splits ~30 ms (hot store hit rate ~55%, cold ~0.83 GB/token, ~28 GB/s; the laptop reads 36-38 GB/s with 4+ threads), GPU Q8_0 matvecs 8.8 ms (the dense weights are read 48 times per token too), hot NVFP4 experts 3.9 ms, ~5,800 small kernels ~10 ms, gaps (97 CPU/GPU hand-offs, graph launches) ~22 ms. 6,190 GPU kernels per token, 12,178 graph nodes.
+
+- CPU NVFP4 kernel: AVX2 vec_dot is shuffle-port bound (~14 port-5 uops per 64 weights, 8.6 GB/s per thread in cache). A zmm VNNI version was slower (7.2 GB/s), a ymm VNNI variant +8%; bench in `toolbag/bench/nvfp4/nvbench.c`. A repacked 8x8 layout would cut the shuffles 2x, but `ggml_mul_mat_id_cold` (hot store tier) and mmap loading both need the plain layout. Upside is at most ~30 -> ~23 ms of the CPU half. Not done; reverted.
+- Fit: `-ehs -1` without `-ubg` now sets `--ubatch-gen 32` (common_fit_apply). Before: fit sized for the 3.2 GB prompt buffer and put no dense layer on the GPU (5.2 t/s). After: 25/25 layers, 12 hot slots, 14.2 t/s with the plain `-ehs -1 -epf 2`.
+- Large batches: `grow_ubatch()` steps down from `-ub` by halves when the buffers do not fit (it stayed at 32 before). 9k-token prompt with `-epf 2`: 512 fails, 256 runs, 59 t/s.
+- Graph dedupe (unsloth c729a87dd): 12,178 -> 11,178 nodes, PPL identical (3.6767), but no speed gain (interleaved A/B, 4 runs each: 14.4 vs 13.9 t/s mean). Not kept.
+- So the GPU half (~45 ms of ~77) is per-step cost (launches, hand-offs, matvecs re-reading the dense weights per visit), not per-token arithmetic. A speculative step of k tokens pays it once: DSpark is the biggest decode lever left. Banded attention helps prompt speed and the prompt buffer (3.2 GB at `-ub 512`, 16k ctx), not decode.
+- `GGML_SPLIT_TIMES=1` (PROBE in `ggml_backend_sched_compute_splits`, temporary): syncs after each split and prints ms per graph per backend every 200 graphs.
+
+## 6. Where the time goes, next steps
+
+Per token the experts read 48 visits x 8 x 8.0M = 3.1B weights (Qwen3.6-35B-A3B: 40 x 8 x 3.1M = 1.0B), ~1.85 GB of NVFP4 + Q8_0 from RAM. At 8.7 t/s that is ~16 GB/s, well under DDR4, and it scales with threads, so the CPU expert matmul is compute bound:
+
+- CPU NVFP4 `vec_dot` is AVX2 only, decodes 4 UE4M3 scales one by one per 64 weights, and has no repack. Microbench (test-backend-ops perf, CPU, 8 of 128 experts, 2304x2304, n=1): nvfp4 564 us, q4_K 296-316 us, q4_0 385 us, iq4_nl 420 us. **An AVX512-VNNI NVFP4 path (and maybe a repack) is the first target**: it keeps the native weights byte for byte.
+- Prompt: the dense relative bias (n_kv x n_ubatch x 24 heads, F32) sizes the prompt buffer; unsloth #378/#386 (banded attention, CUDA kernels) replaces it. Large.
+- Fit: teach the fit that the expert tensors can stay on the CPU and the prefetch slots are optional, so `-ehs -1` lands on the manual config above.
+- DSpark drafter (#405 / ggml-org#32218, 0.4 GB Q8_0 file): speculative decode; with experts on the CPU a verify batch reads more distinct experts, so measure before porting.
