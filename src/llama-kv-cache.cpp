@@ -1741,6 +1741,122 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+uint32_t llama_kv_cache::get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const {
+    if (sinfo.n_stream() != 1 || ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0 ||
+        ubatch.pos == nullptr || ubatch.n_seq_id == nullptr ||
+        ubatch.seq_id == nullptr || ubatch.seq_id[0] == nullptr) {
+        return 0;
+    }
+
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+
+    const uint32_t stream = seq_to_stream[seq_id];
+    if (sinfo.strm[0] < 0 || (uint32_t) sinfo.strm[0] != stream || stream >= v_cells.size()) {
+        return 0;
+    }
+
+    const auto & cells = v_cells[stream];
+    const llama_pos pos_max = cells.seq_pos_max(seq_id);
+
+    if (pos_max < 0 || pos_max >= (llama_pos) cells.size()) {
+        return 0;
+    }
+
+    // the banded op aligns Q to the tail of K: the ubatch must be that monotonic tail, else dense bias
+    if ((uint32_t) pos_max + 1 < ubatch.n_tokens) {
+        return 0;
+    }
+    const llama_pos pos_start = pos_max + 1 - ubatch.n_tokens;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.pos[i] != pos_start + (llama_pos) i ||
+            ubatch.n_seq_id[i] < 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq_id) {
+            return 0;
+        }
+    }
+
+    // the sequence must be one run of cells c0 + pos, pos = 0..pos_max; the cells before c0 hold other sequences
+    // (several slots in a unified cache) and are masked, so the distances stay cell differences
+    uint32_t c0 = 0;
+    while (c0 < cells.size() && (cells.is_empty(c0) || !cells.seq_has(c0, seq_id))) {
+        ++c0;
+    }
+    if ((uint64_t) c0 + pos_max + 1 > cells.size()) {
+        return 0;
+    }
+    for (llama_pos pos = 0; pos <= pos_max; ++pos) {
+        const uint32_t i = c0 + pos;
+        if (cells.is_empty(i) || cells.pos_get(i) != pos || !cells.seq_has(i, seq_id)) {
+            return 0;
+        }
+    }
+
+    return c0 + pos_max + 1;
+}
+
+uint32_t llama_kv_cache::get_n_kv_pos_sorted(const slot_info & sinfo, const llama_ubatch & ubatch, std::vector<int32_t> & order) const {
+    order.clear();
+    if (sinfo.n_stream() != 1 || ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0 ||
+        ubatch.pos == nullptr || ubatch.n_seq_id == nullptr ||
+        ubatch.seq_id == nullptr || ubatch.seq_id[0] == nullptr) {
+        return 0;
+    }
+
+    const llama_seq_id seq_id = ubatch.seq_id[0][0];
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+
+    const uint32_t stream = seq_to_stream[seq_id];
+    if (sinfo.strm[0] < 0 || (uint32_t) sinfo.strm[0] != stream || stream >= v_cells.size()) {
+        return 0;
+    }
+
+    const auto & cells = v_cells[stream];
+    const llama_pos pos_max = cells.seq_pos_max(seq_id);
+    if (pos_max < 0 || (uint32_t) pos_max + 1 < ubatch.n_tokens) {
+        return 0;
+    }
+
+    // the ubatch must be the monotonic tail of the sequence
+    const llama_pos pos_start = pos_max + 1 - ubatch.n_tokens;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.pos[i] != pos_start + (llama_pos) i ||
+            ubatch.n_seq_id[i] < 1 || ubatch.seq_id[i] == nullptr || ubatch.seq_id[i][0] != seq_id) {
+            return 0;
+        }
+    }
+
+    llama_pos pos_lo = pos_max;
+    uint32_t  n_seq  = 0;
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+            pos_lo = std::min(pos_lo, cells.pos_get(i));
+            ++n_seq;
+        }
+    }
+    const uint32_t n = (uint32_t) (pos_max - pos_lo + 1);
+    if (n != n_seq) {
+        return 0; // a gap, or a position held twice
+    }
+
+    order.assign(n, -1);
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+            int32_t & slot = order[cells.pos_get(i) - pos_lo];
+            if (slot >= 0) {
+                order.clear();
+                return 0;
+            }
+            slot = (int32_t) i;
+        }
+    }
+
+    return n;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
@@ -3672,6 +3788,57 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
+    return get_n_kv_banded(nullptr, false);
+}
+
+uint32_t llama_kv_cache_context::get_n_kv_banded(std::vector<int32_t> * order, bool reserve_gather) const {
+    if (order) {
+        order->clear();
+    }
+    if (kv == nullptr) {
+        return 0;
+    }
+    // the reserve context has no ubatch: report the whole cache as banded so the worst-case graph
+    // is the banded one, the dense fallback is chunked to a bounded size
+    if (ubatches.empty()) {
+        if (lctx != nullptr || kv->get_n_stream() != 1) {
+            return 0;
+        }
+        if (order && reserve_gather) {
+            order->resize(n_kv);
+            for (uint32_t i = 0; i < n_kv; ++i) {
+                (*order)[i] = (int32_t) i;
+            }
+        }
+        return n_kv;
+    }
+    if (i_cur >= ubatches.size() || i_cur >= sinfos.size()) {
+        return 0;
+    }
+
+    const uint32_t result = kv->get_n_kv_pos_contiguous(sinfos[i_cur], ubatches[i_cur]);
+    if (result > 0 && result <= (uint32_t) n_kv) {
+        return result;
+    }
+    if (!order) {
+        return 0;
+    }
+
+    const uint32_t n = kv->get_n_kv_pos_sorted(sinfos[i_cur], ubatches[i_cur], *order);
+    for (const int32_t c : *order) {
+        if (c < 0 || (uint32_t) c >= n_kv) {
+            order->clear();
+            return 0;
+        }
+    }
+    return n;
+}
+
+uint32_t llama_kv_cache_context::get_size() const {
+    return kv->get_size();
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

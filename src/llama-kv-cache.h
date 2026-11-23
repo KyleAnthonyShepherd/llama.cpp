@@ -207,6 +207,14 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // cells c0 + n of the one sequence of the ubatch when position p lives in cell c0 + p and the ubatch
+    // is the tail of that run (banded attention), 0 for any other layout
+    uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+
+    // the cells of the one sequence of the ubatch sorted by position, when they hold positions
+    // pos_lo..pos_max without a gap and the ubatch is the tail (banded attention over a ring, e.g. SWA)
+    uint32_t get_n_kv_pos_sorted(const slot_info & sinfo, const llama_ubatch & ubatch, std::vector<int32_t> & order) const;
+
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -481,6 +489,13 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_kv_pos_contiguous() const;
+    uint32_t get_size() const;
+
+    // K/V cells of the banded attention for the current ubatch, 0 = dense. A sequence stored as cells c0 + pos
+    // leaves order empty (the cells are viewed in place); otherwise order gets the cells sorted by position
+    // (the K/V rows are gathered), if order is given. reserve_gather: the reserve graph models the gather
+    uint32_t get_n_kv_banded(std::vector<int32_t> * order, bool reserve_gather) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -521,8 +536,8 @@ public:
 private:
     llama_memory_status status;
 
-    llama_kv_cache * kv;
-    llama_context * lctx;
+    llama_kv_cache * kv   = nullptr;
+    llama_context  * lctx = nullptr;
 
     //
     // update context

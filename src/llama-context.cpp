@@ -1852,6 +1852,17 @@ static size_t llama_op_scratch(const ggml_tensor * node) {
                 // cuBLAS in half precision converts b and keeps the output
                 return (size_t) (rows*b->ne[0] + ggml_nelements(node))*sizeof(ggml_fp16_t);
             }
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
+            {
+                // quantized K/V go to an F16 copy, the split-KV decode keeps (D + 2) floats per row and chunk
+                const ggml_tensor * q = node->src[0];
+                const ggml_tensor * k = node->src[1];
+                const ggml_tensor * v = node->src[2];
+                const size_t conv = (size_t) ((ggml_is_quantized(k->type) ? ggml_nelements(k) : 0) +
+                                              (ggml_is_quantized(v->type) ? ggml_nelements(v) : 0))*sizeof(ggml_fp16_t);
+                const size_t part = q->ne[1] <= 16 ? (size_t) ggml_nrows(q)*64*(q->ne[0] + 2)*sizeof(float) : 0;
+                return conv + part;
+            }
         case GGML_OP_FLASH_ATTN_EXT:
             {
                 // a quantized cache is converted to F16 first
