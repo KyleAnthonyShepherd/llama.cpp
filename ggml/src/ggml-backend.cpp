@@ -2321,6 +2321,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 pf_splits.push_back(i);
             }
         }
+
+        // the slot is valid only during its own split: a weight copy that a later split reads too
+        // (layers that share weights, e.g. inkling2_loop) must be copied into the compute buffer
+        if (!pf_splits.empty()) {
+            std::vector<uint8_t> shared(pf_splits.size(), 0);
+            for (int i = 0; i < sched->n_splits; i++) {
+                const struct ggml_cgraph & g = splits[i].graph;
+                for (int n = 0; n < g.n_nodes; n++) {
+                    if (g.nodes[n]->op != GGML_OP_MUL_MAT_ID) {
+                        continue;
+                    }
+                    for (size_t k = 0; k < pf_splits.size(); k++) {
+                        if (pf_splits[k] != i && g.nodes[n]->src[0] == splits[pf_splits[k]].graph.nodes[0]->src[0]) {
+                            shared[k] = 1;
+                        }
+                    }
+                }
+            }
+            size_t n_keep = 0;
+            for (size_t k = 0; k < pf_splits.size(); k++) {
+                if (!shared[k]) {
+                    pf_splits[n_keep++] = pf_splits[k];
+                }
+            }
+            pf_splits.resize(n_keep);
+        }
     }
 
     auto pf_upload = [&](size_t k) {
