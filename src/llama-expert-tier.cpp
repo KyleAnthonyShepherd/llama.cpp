@@ -116,24 +116,19 @@ static ggml_tensor * gather_per_draw(ggml_context * ctx,
     return ggml_reshape_3d(ctx, r, 1, n_expert_used, n_tokens);
 }
 
-ggml_tensor * llama_expert_tier_build(ggml_context * ctx,
-                                      ggml_tensor * w,
-                                      ggml_tensor * cur,
-                                      ggml_tensor * ids,
-                                      ggml_tensor * w_s) {
+static bool tier_lookup(ggml_tensor * w, int64_t n_tokens, tier_entry & ent) {
     const int64_t n_tokens_max = llama_expert_tier_max_tokens();
-    if (cur->ne[2] > n_tokens_max || !ggml_is_quantized(w->type)) {
+    if (n_tokens > n_tokens_max || !ggml_is_quantized(w->type)) {
         // one-shot: a silently bypassed tier looks exactly like an engaged one
         static bool logged = false;
         if (!logged && llama_expert_tier_has(w)) {
             logged = true;
             LLAMA_LOG_WARN("%s: expert tier bypassed: n_tokens=%d (max %d), %s is %s\n",
-                    __func__, (int) cur->ne[2], (int) n_tokens_max, w->name, ggml_type_name(w->type));
+                    __func__, (int) n_tokens, (int) n_tokens_max, w->name, ggml_type_name(w->type));
         }
-        return nullptr;
+        return false;
     }
 
-    tier_entry ent;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         auto it = g_table.find(tier_key(w));
@@ -143,26 +138,34 @@ ggml_tensor * llama_expert_tier_build(ggml_context * ctx,
                 logged = true;
                 LLAMA_LOG_WARN("%s: expert tier bypassed: %s has no registered hot store\n", __func__, w->name);
             }
-            return nullptr;
+            return false;
         }
         ent = it->second;
     }
-
-    const int n_experts     = (int) w->ne[2];
-    const int n_expert_used = (int) ids->ne[0];
-    const int n_tokens      = (int) cur->ne[2];
 
     {
         static bool logged = false;
         if (!logged) {
             logged = true;
-            LLAMA_LOG_INFO("%s: expert tier engaged: n_tokens=%d, %s\n", __func__, (int) cur->ne[2], w->name);
+            LLAMA_LOG_INFO("%s: expert tier engaged: n_tokens=%d, %s\n", __func__, (int) n_tokens, w->name);
         }
     }
 
-    // The flatten and the two gathers off it are the same for this layer's gate, up and down,
-    // which all pass the same router selection. Build them once and reuse (see tier_memo).
-    // ggml_cont defends against argsort views that may not be contiguous.
+    return true;
+}
+
+bool llama_expert_tier_serves(ggml_tensor * w, int64_t n_tokens) {
+    tier_entry ent;
+    return tier_lookup(w, n_tokens, ent);
+}
+
+// The flatten and the gathers off it are the same for all expert matmuls of a layer, which pass the same
+// router selection. Build them once and reuse (see tier_memo).
+// ggml_cont defends against argsort views that may not be contiguous.
+static void tier_memo_update(ggml_context * ctx, const tier_entry & ent, ggml_tensor * ids, int n_experts) {
+    const int n_expert_used = (int) ids->ne[0];
+    const int n_tokens      = (int) ids->ne[1];
+
     if (g_memo.selected != ids || g_memo.hot_lut != ent.hot_lut) {
         ggml_tensor * flat_ids = ggml_reshape_1d(ctx,
             ggml_cont(ctx, ids), n_expert_used * n_tokens);
@@ -176,6 +179,57 @@ ggml_tensor * llama_expert_tier_build(ggml_context * ctx,
         g_memo.flat_ids = flat_ids;
         g_memo.ids_hot  = ggml_cast(ctx, ggml_reshape_2d(ctx, base, n_expert_used, n_tokens), GGML_TYPE_I32);
     }
+}
+
+ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
+                                           ggml_tensor * w,
+                                           ggml_tensor * cur,
+                                           ggml_tensor * ids,
+                                           ggml_tensor * w_s,
+                                           bool hot) {
+    tier_entry ent;
+    if (!tier_lookup(w, cur->ne[2], ent)) {
+        return nullptr;
+    }
+
+    const int n_experts     = (int) w->ne[2];
+    const int n_expert_used = (int) ids->ne[0];
+    const int n_tokens      = (int) cur->ne[2];
+
+    if (hot) {
+        tier_memo_update(ctx, ent, ids, n_experts);
+
+        ggml_tensor * res = ggml_mul_mat_id(ctx, ent.dst_hot, cur, g_memo.ids_hot);
+        if (w_s) {
+            res = ggml_mul(ctx, res, gather_per_draw(ctx, w_s, g_memo.flat_ids, n_experts, n_expert_used, n_tokens));
+        }
+        return res;
+    }
+
+    ggml_tensor * res = ggml_mul_mat_id_cold(ctx, w, cur, ids, ent.cold_mask);
+    if (w_s) {
+        // gathered from the real ids, so this part needs no other input from the hot side
+        ggml_tensor * s = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, w_s, 1, n_experts, 1), 1, n_experts, n_tokens, 1);
+        res = ggml_mul(ctx, res, ggml_get_rows(ctx, s, ids));
+    }
+    return res;
+}
+
+ggml_tensor * llama_expert_tier_build(ggml_context * ctx,
+                                      ggml_tensor * w,
+                                      ggml_tensor * cur,
+                                      ggml_tensor * ids,
+                                      ggml_tensor * w_s) {
+    tier_entry ent;
+    if (!tier_lookup(w, cur->ne[2], ent)) {
+        return nullptr;
+    }
+
+    const int n_experts     = (int) w->ne[2];
+    const int n_expert_used = (int) ids->ne[0];
+    const int n_tokens      = (int) cur->ne[2];
+
+    tier_memo_update(ctx, ent, ids, n_experts);
 
     // hot path: GPU tier tensor, indexed by hot slot.
     ggml_tensor * hot = ggml_mul_mat_id(ctx, ent.dst_hot, cur, g_memo.ids_hot);

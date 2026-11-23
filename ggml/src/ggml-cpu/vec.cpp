@@ -377,6 +377,74 @@ void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * G
     *s = sumf;
 }
 
+// tanh(x) = 1 - 2/(exp(2x) + 1); odd Taylor terms below |x| = 0.25, where the subtraction loses digits
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+inline static __m512 ggml_v_tanh(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 ax  = _mm512_abs_ps(x);
+    const __m512 e   = ggml_v_expf(_mm512_add_ps(ax, ax));
+    const __m512 t   = _mm512_sub_ps(one, _mm512_div_ps(_mm512_set1_ps(2.0f), _mm512_add_ps(e, one)));
+    const __m512 x2  = _mm512_mul_ps(ax, ax);
+    __m512 p = _mm512_fmadd_ps(x2, _mm512_set1_ps(62.0f/2835.0f), _mm512_set1_ps(-17.0f/315.0f));
+    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(2.0f/15.0f));
+    p = _mm512_fmadd_ps(x2, p, _mm512_set1_ps(-1.0f/3.0f));
+    p = _mm512_fmadd_ps(_mm512_mul_ps(x2, ax), p, ax);
+    const __m512 r = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.25f), _CMP_LT_OQ), t, p);
+    return _mm512_or_ps(r, _mm512_and_ps(x, _mm512_set1_ps(-0.0f)));
+}
+
+inline static __m512 ggml_v_sigmoid(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    return _mm512_div_ps(one, _mm512_add_ps(one, ggml_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+#elif defined(__AVX2__) && defined(__FMA__)
+inline static __m256 ggml_v_tanh(__m256 x) {
+    const __m256 one  = _mm256_set1_ps(1.0f);
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 ax   = _mm256_andnot_ps(sign, x);
+    const __m256 e    = ggml_v_expf(_mm256_add_ps(ax, ax));
+    const __m256 t    = _mm256_sub_ps(one, _mm256_div_ps(_mm256_set1_ps(2.0f), _mm256_add_ps(e, one)));
+    const __m256 x2   = _mm256_mul_ps(ax, ax);
+    __m256 p = _mm256_fmadd_ps(x2, _mm256_set1_ps(62.0f/2835.0f), _mm256_set1_ps(-17.0f/315.0f));
+    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(2.0f/15.0f));
+    p = _mm256_fmadd_ps(x2, p, _mm256_set1_ps(-1.0f/3.0f));
+    p = _mm256_fmadd_ps(_mm256_mul_ps(x2, ax), p, ax);
+    const __m256 r = _mm256_blendv_ps(t, p, _mm256_cmp_ps(ax, _mm256_set1_ps(0.25f), _CMP_LT_OQ));
+    return _mm256_or_ps(r, _mm256_and_ps(x, sign));
+}
+
+inline static __m256 ggml_v_sigmoid(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    return _mm256_div_ps(one, _mm256_add_ps(one, ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), x))));
+}
+#endif
+
+void ggml_vec_situ_f32(const int n, float * y, const float * g, const float * u, const float * p) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    for (; i + 15 < n; i += 16) {
+        const __m512 vg = _mm512_loadu_ps(g + i);
+        const __m512 vu = _mm512_loadu_ps(u + i);
+        const __m512 a  = _mm512_fmadd_ps(ggml_v_tanh(_mm512_fmadd_ps(vg, _mm512_set1_ps(p[0]), _mm512_set1_ps(p[1]))), _mm512_set1_ps(p[2]), _mm512_set1_ps(p[3]));
+        const __m512 b  = _mm512_fmadd_ps(ggml_v_tanh(_mm512_fmadd_ps(vu, _mm512_set1_ps(p[4]), _mm512_set1_ps(p[5]))), _mm512_set1_ps(p[6]), _mm512_set1_ps(p[7]));
+        _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_mul_ps(a, ggml_v_sigmoid(vg)), b));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    for (; i + 7 < n; i += 8) {
+        const __m256 vg = _mm256_loadu_ps(g + i);
+        const __m256 vu = _mm256_loadu_ps(u + i);
+        const __m256 a  = _mm256_fmadd_ps(ggml_v_tanh(_mm256_fmadd_ps(vg, _mm256_set1_ps(p[0]), _mm256_set1_ps(p[1]))), _mm256_set1_ps(p[2]), _mm256_set1_ps(p[3]));
+        const __m256 b  = _mm256_fmadd_ps(ggml_v_tanh(_mm256_fmadd_ps(vu, _mm256_set1_ps(p[4]), _mm256_set1_ps(p[5]))), _mm256_set1_ps(p[6]), _mm256_set1_ps(p[7]));
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_mul_ps(a, ggml_v_sigmoid(vg)), b));
+    }
+#endif
+    for (; i < n; ++i) {
+        const float a = tanhf(g[i]*p[0] + p[1])*p[2] + p[3];
+        const float b = tanhf(u[i]*p[4] + p[5])*p[6] + p[7];
+        y[i] = a*(1.0f/(1.0f + expf(-g[i])))*b;
+    }
+}
+
 void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)

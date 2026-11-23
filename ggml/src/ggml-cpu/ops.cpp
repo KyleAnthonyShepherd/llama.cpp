@@ -4168,6 +4168,35 @@ void ggml_compute_forward_rms_norm(
     }
 }
 
+// fused SiTU chain (see ggml_vec_situ_f32): g and u are row views of one tensor, dst is contiguous
+void ggml_compute_forward_situ_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * g,
+        const ggml_tensor * u,
+        const float * p,
+        ggml_tensor * dst) {
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t nc = dst->ne[0];
+    const int64_t nr = ggml_nrows(dst);
+
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ir++) {
+        const int64_t i1 = ir % dst->ne[1];
+        const int64_t i2 = (ir / dst->ne[1]) % dst->ne[2];
+        const int64_t i3 = ir / (dst->ne[1]*dst->ne[2]);
+
+        ggml_vec_situ_f32(nc,
+            (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]),
+            (const float *) ((const char *) g->data + i1*g->nb[1] + i2*g->nb[2] + i3*g->nb[3]),
+            (const float *) ((const char *) u->data + i1*u->nb[1] + i2*u->nb[2] + i3*u->nb[3]), p);
+    }
+}
+
 // Fused RMS_NORM + MUL: computes dst = rms_norm(src0) * src1 in a single pass.
 // This avoids materializing the intermediate rms_norm result in memory.
 void ggml_compute_forward_rms_norm_mul_fused(

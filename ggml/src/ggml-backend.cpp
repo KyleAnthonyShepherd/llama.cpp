@@ -1777,7 +1777,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     }
                     // check if a weight is on a different and incompatible backend
                     // by starting a new split, the memory of the previously offloaded weights can be reused
-                    if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                    // a weight this backend holds a copy of already gains nothing from a new split
+                    if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                        tensor_id_copy(hash_id(src), cur_backend_id, 0) == NULL) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
                             need_new_split = true;
@@ -2310,6 +2312,74 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 }
 
+// A device split followed by a CPU split that reads only the first part of it (e.g. the router of a MoE layer
+// whose hot experts run on the GPU and cold experts on the CPU): returns how many nodes of the split the next
+// split's inputs need, so the rest can run while the CPU split computes. -1: no overlap.
+static int ggml_backend_sched_overlap_head(ggml_backend_sched_t sched, int split_id) {
+    static const bool off = getenv("GGML_SCHED_NO_OVERLAP") != NULL;
+    if (off || sched->callback_eval || split_id + 1 >= sched->n_splits) {
+        return -1;
+    }
+
+    const struct ggml_backend_sched_split * split = &sched->splits[split_id];
+    const struct ggml_backend_sched_split * next  = &sched->splits[split_id + 1];
+
+    ggml_backend_dev_t dev      = ggml_backend_get_device(sched->backends[split->backend_id]);
+    ggml_backend_dev_t dev_next = ggml_backend_get_device(sched->backends[next->backend_id]);
+    if (dev == NULL || dev_next == NULL || next->n_inputs == 0 ||
+        ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || ggml_backend_dev_type(dev_next) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return -1;
+    }
+
+    auto base = [](const struct ggml_tensor * t) {
+        while (t->view_src) {
+            t = t->view_src;
+        }
+        return t;
+    };
+
+    const struct ggml_cgraph & g = split->graph;
+
+    int head = 0;
+    for (int j = 0; j < next->n_inputs; j++) {
+        const struct ggml_tensor * in = next->inputs[j];
+        const bool user_input = (in->flags & GGML_TENSOR_FLAG_INPUT) || (in->view_src && (in->view_src->flags & GGML_TENSOR_FLAG_INPUT));
+        if (user_input || ggml_backend_sched_is_host_weight(in)) {
+            return -1;
+        }
+        // the input, or the node it is a view of
+        for (int n = g.n_nodes - 1; n >= head; n--) {
+            bool found = false;
+            for (const struct ggml_tensor * t = in; t != NULL && !found; t = t->view_src) {
+                found = g.nodes[n] == t;
+            }
+            if (found) {
+                head = n + 1;
+                break;
+            }
+        }
+    }
+
+    // the rest must do some work, and must not write to the memory of an input before it is copied
+    bool work = false;
+    for (int n = head; n < g.n_nodes; n++) {
+        const struct ggml_tensor * node = g.nodes[n];
+        if (ggml_is_view_op(node->op)) {
+            continue;
+        }
+        work = true;
+        if (node->view_src) {
+            for (int j = 0; j < next->n_inputs; j++) {
+                if (base(node) == base(next->inputs[j])) {
+                    return -1;
+                }
+            }
+        }
+    }
+
+    return work ? head : -1;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2368,6 +2438,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         pf_upload(0);
     }
 
+    // a split whose inputs were copied before the previous split finished (see ggml_backend_sched_overlap_head)
+    int inputs_ahead = -1;
+
     // PROBE (temporary): GGML_SPLIT_TIMES=1 syncs after every split and sums the time per backend
     static const bool probe = getenv("GGML_SPLIT_TIMES") != NULL;
     static int64_t probe_us[GGML_SCHED_MAX_BACKENDS] = {0};
@@ -2403,23 +2476,48 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id], cst);
+        auto copy_inputs = [&](struct ggml_backend_sched_split * s, ggml_backend_sched_copy_state & st) {
+            for (int input_id = 0; input_id < s->n_inputs; input_id++) {
+                if (!ggml_backend_sched_is_host_weight(s->inputs[input_id])) {
+                    ggml_backend_sched_copy_input(sched, s, s->inputs[input_id], st);
+                }
             }
-        }
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, split->inputs[input_id], cst);
+            for (int input_id = 0; input_id < s->n_inputs; input_id++) {
+                if (ggml_backend_sched_is_host_weight(s->inputs[input_id])) {
+                    ggml_backend_sched_copy_input(sched, s, s->inputs[input_id], st);
+                }
             }
+
+            // user inputs from host memory were queued on the split backend, wait for them once
+            if (st.user_inputs_pending) {
+                ggml_backend_synchronize(sched->backends[s->backend_id]);
+            }
+        };
+
+        if (inputs_ahead != split_id) {
+            copy_inputs(split, cst);
         }
 
-        // user inputs from host memory were queued on the split backend, wait for them once
-        if (cst.user_inputs_pending) {
-            ggml_backend_synchronize(split_backend);
-        }
+        const int head = pf ? -1 : ggml_backend_sched_overlap_head(sched, split_id);
+        if (head >= 0) {
+            // the first part, then the inputs of the next (CPU) split, then the rest of this split runs beside it
+            enum ggml_status ec = GGML_STATUS_SUCCESS;
+            if (head > 0) {
+                struct ggml_cgraph gv = ggml_graph_view(&split->graph, 0, head);
+                ec = ggml_backend_graph_compute_async(split_backend, &gv);
+            }
+            if (ec == GGML_STATUS_SUCCESS) {
+                ggml_backend_sched_copy_state cst_next;
+                copy_inputs(&splits[split_id + 1], cst_next);
+                inputs_ahead = split_id + 1;
 
-        if (!sched->callback_eval) {
+                struct ggml_cgraph gv = ggml_graph_view(&split->graph, head, split->graph.n_nodes);
+                ec = ggml_backend_graph_compute_async(split_backend, &gv);
+            }
+            if (ec != GGML_STATUS_SUCCESS) {
+                return ec;
+            }
+        } else if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (cst.pf_cpy) {
                 // the kernels took the slot address at launch, the allocator keeps its own address for later graphs

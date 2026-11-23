@@ -137,3 +137,46 @@ Active parameters per token (from the GGUFs, embeddings excluded): Qwen3.6-35B-A
 Why it loses here: `GGML_SPLIT_TIMES=1` per step, single token CPU 35 + GPU 31 ms; DSpark n_max 1 (2-token verify + 2 draft graphs) CPU ~74 + GPU ~56 ms. Consecutive tokens pick nearly disjoint experts (8 of 128), so the CPU expert half scales with the tokens verified, and that half dominates on this laptop. Qwen's MTP pays off because its CPU expert bytes per token are a third of Inkling's. DSpark should help where the experts live in VRAM.
 
 **Prefetch of the looped layers (2026-11-23):** already in place - all 96 expert splits of a prompt graph are prefetched (the #396 views make every visit a separate host weight). The missing overlap was elsewhere: once per ubatch the hot-store heat reader copied the 8 selected ids of every token on its own, 2048 tokens x 48 visits = 98,304 synchronous 32-byte reads (~1.5 s, GPU and link idle; 6.3 s idle in an 18 s capture). One read per layer of the strided span: idle 0.45 s, the link ~80% busy. 10.6k-token prompt at `-b 2048 -ub 2048`: 353 -> 431 t/s (`-ub 512` stays ~160, upload bound). The same reader serves Qwen3.6-35B-A3B on master. Next for decode: `PLAN-inkling2-handoffs.md`.
+
+## 9. Fewer CPU/GPU hand-offs in decode (2026-11-23, `PLAN-inkling2-handoffs.md`)
+
+What changed (uncommitted at the time of writing):
+
+1. **Merge once per layer visit** (`build_moe_ffn`, `llama_expert_tier_build_part`): with the hot store tier, the hot part (GPU slots) and the cold part (CPU experts) each run the whole expert FFN (gate_up, `.scale`, SiTU, down) and are added once, before the down `.scale` and the router weights. Exact, since each draw is non-zero in only one part and act(0) = 0. Only for SILU / SITU / GELU / RELU / RELU_SQR, no expert biases, no LoRA, no MoE cache, not the amax archs; else the per-matmul merge as before. `LLAMA_EXPERT_TIER_PER_MATMUL=1` forces the old merge for A/B.
+2. **Scheduler**: a node that reads a weight on another backend no longer starts a new split when the split's backend holds a copy of that weight already. Without it the second cold matmul started its own CPU split because it reads the GPU cold mask a second time (3 splits per visit instead of 2).
+3. **Fused CPU SiTU** (`ggml_cpu_try_fuse_ops`, `ggml_vec_situ_f32`): the same 10-node chain the CUDA fusion matches, one CPU node, AVX512 / AVX2. tanh = 1 - 2/(exp(2x) + 1) with odd Taylor terms below |x| = 0.25: max relative error 4e-7, mean 2e-8 (numpy check over [-10, 10] and 1e-8..1).
+4. **Overlap** (`ggml_backend_sched_overlap_head`): a GPU split followed by a CPU split is launched in two parts: the nodes the CPU split's inputs need, then (after those inputs are copied) the rest, which runs beside the CPU split. Here the rest is the router weights and the whole hot chain. `GGML_SCHED_NO_OVERLAP=1` turns it off.
+
+Decode graph: **194 -> 98 splits** (2 per visit, `GGML_SCHED_DEBUG=2`). CPU split inputs per visit: normed x, the ids, the cold mask; the GPU split gets the cold output (72 KB) and the two `.scale` host weights.
+
+Why the plan's estimate (~0.11 ms per hand-off, 14 -> 16 t/s) did not hold: merge alone (no CPU fusion) was *slower*. `GGML_SPLIT_TIMES` per token: before CPU 38.0 + GPU 31.1 ms, merge only CPU 44.5 + GPU 31.6 (29.3 in a second run). A temporary CPU per-op probe showed the cold SiTU chain at ~56 us per visit (scalar tanhf/sigmoid ~10.7 us per op, 3 per visit), 2.7 ms per token, while the 48 saved round trips (96 splits) saved only ~1.8 ms of GPU time (~0.04 ms each). The 22 ms of "gaps" in the earlier Nsight profile is mostly the GPU waiting for the CPU matmuls, not hand-off overhead.
+
+Speed, Inkling greedy `req_code.json`, `-t 8 -c 16384 -ehs -1 -epf 2`, interleaved (the laptop ran hotter than at the start of the day, when the same base gave 13.7-14.5):
+
+| build | runs (t/s) | mean |
+|---|---|---|
+| before | 12.42, 12.95, 12.59, 12.18 | 12.54 |
+| all four changes | 13.91, 12.68, 13.37, 13.22 | 13.30 (+6%) |
+| overlap off | 13.08, 13.00, 13.49, 13.32 | 13.22 |
+| overlap on vs off, 4 more pairs | 15.17 / 13.19, 13.10 / 13.07, 13.17 / 13.00, 12.96 / 12.80 | on wins 6 of 8 pairs, ~+1% |
+
+Nsight (`--cuda-graph-trace=node`, 8 s): with overlap 316 ms of kernels run inside the CPU windows (~0.085 ms per visit), 0 without. The gain is smaller than that: the split launch costs a second graph launch and breaks the topk-moe fusion in the first part.
+
+Numerics. The model's perplexity moves a lot with ulp-level changes, so PPL alone cannot show exactness here: fused vs unfused CPU SiTU (1e-7 relative) moves 512-ctx PPL by 0.0026. KLD vs stock (`-ehs 0`, `-ub 32`, 512 ctx, 4 chunks of the docs text, so the tier engages):
+
+| path | KLD | same top |
+|---|---|---|
+| old per-matmul merge, all experts cold | 0.0030 | 97.8% |
+| new merge, all experts cold | 0.0027 | 97.7% |
+| old per-matmul merge, hot store live | 0.0030 | 98.2% |
+| new merge, hot store live | 0.0030 | 97.5% |
+
+PPL 2048 ctx, 4 chunks, `-ub 32` on the concatenated `docs/*.md`: stock 3.6925, old tier all cold 3.6925, new all cold 3.6679 (no CPU fusion) / 3.6721 (fused); hot store live (`-ehs 16`): old 3.6875, new 3.6808. Greedy text cannot be compared either: the hot store makes runs differ even with `LLAMA_EXPERT_SWAP=sync`.
+
+Other checks: test-backend-ops CUDA0 MUL_MAT_ID 1251/1251 (one failure of the bf16 `skip=1` n=129 case in 5 suite runs, not reproduced in 3 single runs or 4 more suite runs, base and new), SITU_FUSE 3/3 (also with `GGML_CPU_DISABLE_FUSION=1`). Long prompt (`req_long.json`, `-b 2048 -ub 2048`): 426 / 399 t/s before, 423 / 405 after.
+
+Qwen3.6-35B-A3B (unsloth UD-Q4_K_S, MTP n_max 1, `-ehs -1 -epf 2 -fitt 256 -fa on`), same builds: before 41.4, 36.9, 35.2 t/s (mean 37.8, mean draft length 1.84 / 1.79 / 1.78); after 40.3, 39.1, 41.4 (mean 40.3, length 1.86 / 1.87 / 1.86). +6.5% in t/s, ~+3% per verify step.
+
+Knobs (plan section B, new build, 2 rounds each): `-t 8` 11.79 / 13.30, `-t 8 --poll 100` 13.14 / 13.39, `-t 6 --poll 100` 12.74 / 13.17, `-t 10 --poll 100` 12.77 / 12.72 t/s. `--poll 100` at `-t 8` is the best so far but within the noise; fewer or more threads do not help.
+
+Not done from the handoffs plan: pinned host buffers for split inputs, device copies of the `.scale` tensors (two host-weight uploads per visit remain), a host copy of the cold mask (one more D2H copy per visit). Each is a few us per visit; the CPU expert matmuls (~30 ms per token) still dominate.

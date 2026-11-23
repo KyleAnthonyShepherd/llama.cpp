@@ -64,3 +64,16 @@ ggml_tensor * llama_expert_tier_build(ggml_context * ctx,
                                       ggml_tensor * cur,
                                       ggml_tensor * ids,
                                       ggml_tensor * w_s);
+
+// true if llama_expert_tier_build would engage for `w` at this batch size
+bool llama_expert_tier_serves(ggml_tensor * w, int64_t n_tokens);
+
+// one part of the tiered matmul: the hot GPU slots (hot = true) or the cold CPU experts. The rows of the
+// other part's experts are 0. w_s scales this part only. A caller can run its whole expert FFN on each part
+// and add the two results once, if the rows stay 0 through it (no expert biases, act(0) = 0).
+ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
+                                           ggml_tensor * w,
+                                           ggml_tensor * cur,
+                                           ggml_tensor * ids,
+                                           ggml_tensor * w_s,
+                                           bool hot);

@@ -3167,6 +3167,62 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_SCALE) {
+        // SiTU: (s2*tanh(s0*g) + ..)*sigmoid(g) * (s8*tanh(s6*u) + ..), the same chain as ggml_cuda_try_fuse_situ
+        static const enum ggml_op ops[10] = {
+            GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+            GGML_OP_VIEW,  GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL };
+        const int n = 10;
+        if (node_n + n > cgraph->n_nodes) {
+            return 0;
+        }
+        struct ggml_tensor ** nd = cgraph->nodes + node_n;
+        for (int k = 0; k < n; ++k) {
+            if (nd[k]->op != ops[k] || nd[k]->type != GGML_TYPE_F32) {
+                return 0;
+            }
+        }
+        if (ggml_get_unary_op(nd[1]) != GGML_UNARY_OP_TANH || ggml_get_unary_op(nd[3]) != GGML_UNARY_OP_SIGMOID ||
+            ggml_get_unary_op(nd[7]) != GGML_UNARY_OP_TANH) {
+            return 0;
+        }
+        const struct ggml_tensor * g = nd[0]->src[0];
+        const struct ggml_tensor * u = nd[5];
+        if (nd[1]->src[0] != nd[0] || nd[2]->src[0] != nd[1] || nd[3]->src[0] != g ||
+            nd[4]->src[0] != nd[2] || nd[4]->src[1] != nd[3] || nd[6]->src[0] != u || nd[7]->src[0] != nd[6] ||
+            nd[8]->src[0] != nd[7] || nd[9]->src[0] != nd[4] || nd[9]->src[1] != nd[8]) {
+            return 0;
+        }
+        struct ggml_tensor * out = nd[9];
+        if (g->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 || !ggml_are_same_shape(g, u) || !ggml_are_same_shape(g, out) ||
+            g->nb[0] != sizeof(float) || u->nb[0] != sizeof(float) || !ggml_is_contiguous(out) || !g->view_src || g->view_src != u->view_src) {
+            return 0;
+        }
+        // out must not overlap the gate_up tensor that g and u view
+        const char * lo = (const char *) g->view_src->data;
+        const char * hi = lo + ggml_nbytes(g->view_src);
+        if ((const char *) out->data < hi && (const char *) out->data + ggml_nbytes(out) > lo) {
+            return 0;
+        }
+        if (ggml_node_get_use_count(cgraph, node_n + 5) != 1) {
+            return 0;
+        }
+        const int idxs[9] = { node_n, node_n + 1, node_n + 2, node_n + 3, node_n + 4, node_n + 6, node_n + 7, node_n + 8, node_n + 9 };
+        const enum ggml_op ops9[9] = { ops[0], ops[1], ops[2], ops[3], ops[4], ops[6], ops[7], ops[8], ops[9] };
+        const int out_idx = node_n + n - 1;
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 9, ops9, &out_idx, 1)) {
+            return 0;
+        }
+        float p[8];
+        memcpy(p + 0, nd[0]->op_params, 2*sizeof(float));
+        memcpy(p + 2, nd[2]->op_params, 2*sizeof(float));
+        memcpy(p + 4, nd[6]->op_params, 2*sizeof(float));
+        memcpy(p + 6, nd[8]->op_params, 2*sizeof(float));
+
+        ggml_compute_forward_situ_fused(params, g, u, p, out);
+        return n - 1;
+    }
+
     return 0;
 }
 
