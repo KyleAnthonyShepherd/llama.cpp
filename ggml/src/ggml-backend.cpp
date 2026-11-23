@@ -543,7 +543,10 @@ void ggml_backend_tensor_get_2d_async(ggml_backend_t backend, const struct ggml_
 void ggml_backend_tensor_set(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     GGML_ASSERT(tensor);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
-    GGML_ASSERT(buf != NULL && "tensor buffer not set");
+    if (buf == NULL) {
+        GGML_ABORT("tensor buffer not set: '%s' %s [%lld, %lld, %lld]", tensor->name, ggml_type_name(tensor->type),
+                (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2]);
+    }
 
     if (size == 0) {
         return;

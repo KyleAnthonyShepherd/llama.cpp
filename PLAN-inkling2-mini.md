@@ -102,3 +102,36 @@ Per token the experts read 48 visits x 8 x 8.0M = 3.1B weights (Qwen3.6-35B-A3B:
 - Prompt: the dense relative bias (n_kv x n_ubatch x 24 heads, F32) sizes the prompt buffer; unsloth #378/#386 (banded attention, CUDA kernels) replaces it. Large.
 - Fit: teach the fit that the expert tensors can stay on the CPU and the prefetch slots are optional, so `-ehs -1` lands on the manual config above.
 - DSpark drafter (#405 / ggml-org#32218, 0.4 GB Q8_0 file): speculative decode; with experts on the CPU a verify batch reads more distinct experts, so measure before porting.
+
+## 8. Banded attention, the prompt gap, DSpark (2026-11-23)
+
+Active parameters per token (from the GGUFs, embeddings excluded): Qwen3.6-35B-A3B 3.01B (routed experts 1.03B, shared expert 0.13B, attention/GDN 1.32B, LM head 0.51B). Inkling 2 Mini 2.68B counting each weight once, **4.92B counting the loop** (routed 3.06B, attention/conv 1.38B, LM head 0.46B). Both pick 8 experts per layer: Inkling from 128, Qwen from 256 plus one shared expert.
+
+**Banded attention** (commit 164ab0c0f): `GGML_OP_FLASH_ATTN_EXT_BANDED` from unsloth (#378/#386, the Inkling 2 kernels in `fattn-banded.cu`; the Inkling 1 fused-MMA path is not ported, every banded op runs on the kernels of that file). A sequence stored as cells c0 + pos is viewed in place. Beyond unsloth: a ring (the SWA cache once a prompt passes its 4352 cells) gathers its K/V rows and mask columns in position order (`get_n_kv_pos_sorted`, `self_banded_idxs`), so the 40 SWA visits stay banded. Without that the dense fallback took ~12 s of a 25 s prompt window (get_rows of the bias 8 s, permute copies 2.3 s, dense FA 1 s). Env switches for A/B: `LLAMA_INKLING2_NO_BANDED=1`, `LLAMA_INKLING2_NO_GATHER=1`.
+
+- test-backend-ops: 93 banded cases pass on CUDA (incl. Inkling 2 Mini shapes, F16 and Q8_0 caches), FLASH_ATTN_EXT 4146 pass.
+- PPL `-c 2048`, 4 chunks: banded 3.6764, dense 3.6767. `-c 4096`, 2 chunks (SWA wraps): CPU F32 reference 2.8576, GPU banded+gather 2.8604, banded without gather 2.8547, dense 2.8503. The dense path rounds bias + mask to F16, so it is the farthest from the F32 reference.
+
+**Prompt speed, 10.6k-token prompt, `-t 8 -c 16384 -ehs -1 -epf 2`:**
+
+| build | `-ub 512` | `-ub 2048` |
+|---|---|---|
+| before (dense bias) | 59 t/s (no room for ub 512, stepped to 256, experts on CPU) | - |
+| banded, SWA dense when wrapped | 150 | 224 |
+| banded + gather | 159-165 | 346-353 |
+
+`-ub 4096` does not fit 6 GB (3.1 GB compute buffer + 2 x 688 MB prefetch slots) and steps down to 2048.
+
+**The gap to Qwen (~1000 t/s at `-ub 4096 -epf 2`):** prefill is upload-bound now. Each ubatch streams every CPU-resident expert over PCIe Gen4 x8 (~10 GB/s): Inkling 27.5 GiB per ubatch (layers 6-17 go up three times), Qwen ~15 GiB; and Inkling tops out at ub 2048 where Qwen runs 4096. Per token that is ~3.7x the bytes. Profile at ub 2048: ~2.9 s of uploads + ~2.9 s of kernels per ubatch with little overlap. Levers not done: overlap the prefetch uploads with the kernels, shrink the ub 4096 compute buffer, size the SWA cache for the large ubatch (tried: `n_swa*n_seq_max + n_ubatch_max` = 8192 cells cost hot slots and gather time, 256 t/s at ub 2048, reverted).
+
+**DSpark** (commits f2b023608 = upstream #32016 refactor, then ggml-org#32218 at e4b1cb531: 6a6e7a907, d18f312a5 and the init commit): drafter `Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file` (0.50 GB). Fork fixes on top (uncommitted at the time of writing): the state input skips an unallocated tensor, the DSpark head keeps every block row (the fork's out_ids trim for plain DFlash broke it).
+
+| `-ehs -1 -epf 2`, 500 tokens | t/s | acceptance |
+|---|---|---|
+| no draft, greedy code prompt | 13.7-14.7 | - |
+| DSpark n_max 1 | 12.1-12.9 | 68% |
+| DSpark n_max 2 | 11.5-12.3 | 56% |
+| DSpark n_max 3 | 11.0-11.6 | 50% |
+| DSpark n_max 3, story at temp 1.0 | 7.5 (vs 14.2) | 21% |
+
+Why it loses here: `GGML_SPLIT_TIMES=1` per step, single token CPU 35 + GPU 31 ms; DSpark n_max 1 (2-token verify + 2 draft graphs) CPU ~74 + GPU ~56 ms. Consecutive tokens pick nearly disjoint experts (8 of 128), so the CPU expert half scales with the tokens verified, and that half dominates on this laptop. Qwen's MTP pays off because its CPU expert bytes per token are a third of Inkling's. DSpark should help where the experts live in VRAM.
