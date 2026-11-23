@@ -1264,6 +1264,7 @@ struct ggml_backend_sched {
     ggml_backend_buffer_t pf_buf;        // pf_n_slots * pf_slot_size
     struct ggml_context * pf_ctx;
     struct ggml_tensor  * pf_slot[GGML_SCHED_MAX_PREFETCH];
+    struct ggml_tensor  * pf_all;        // the whole buffer: a weight larger than a slot takes neighbouring slots
     ggml_backend_event_t  pf_ready[GGML_SCHED_MAX_PREFETCH]; // upload into the slot is done
     ggml_backend_event_t  pf_done[GGML_SCHED_MAX_PREFETCH];  // the split that read the slot is done
     bool                  pf_done_pending[GGML_SCHED_MAX_PREFETCH];
@@ -2143,23 +2144,47 @@ static struct ggml_tensor * ggml_backend_sched_pf_input(ggml_backend_sched_t sch
     return NULL;
 }
 
-// slot size the current splits need, 0 if none of them is a prefetch candidate
+// slot size the current splits need, 0 if none of them is a prefetch candidate.
+// The slots are sized for the common weights: a rare larger one (at most 1 in 8, e.g. the Q8_0 expert layers of a
+// mostly 4-bit model) takes neighbouring slots and gives up its overlap with the split before it.
 static size_t ggml_backend_sched_pf_need(ggml_backend_sched_t sched) {
     if (sched->pf_n_slots == 0) {
         return 0;
     }
 
     ggml_backend_buffer_type_t buft = sched->bufts[sched->pf_backend_id];
+    const size_t align = ggml_backend_buft_get_alignment(buft);
 
-    size_t size = 0;
+    std::vector<size_t> sizes;
+    size_t size_max = 0;
     for (int i = 0; i < sched->n_splits; i++) {
         const struct ggml_tensor * input = ggml_backend_sched_pf_input(sched, &sched->splits[i]);
         if (input) {
-            size = std::max(size, ggml_backend_buft_get_alloc_size(buft, input));
+            sizes.push_back(GGML_PAD(ggml_backend_buft_get_alloc_size(buft, input), align));
+            size_max = std::max(size_max, sizes.back());
+        }
+    }
+    if (sizes.empty()) {
+        return 0;
+    }
+
+    const size_t size_min = GGML_PAD((size_max + sched->pf_n_slots - 1)/sched->pf_n_slots, align);
+
+    size_t best = size_max;
+    for (const size_t s : sizes) {
+        if (s >= best || s < size_min) {
+            continue;
+        }
+        size_t n_wide = 0;
+        for (const size_t t : sizes) {
+            n_wide += t > s;
+        }
+        if (8*n_wide <= sizes.size()) {
+            best = s;
         }
     }
 
-    return size > 0 ? GGML_PAD(size, ggml_backend_buft_get_alignment(buft)) : 0;
+    return best;
 }
 
 static void ggml_backend_sched_pf_free_slots(ggml_backend_sched_t sched) {
@@ -2172,6 +2197,7 @@ static void ggml_backend_sched_pf_free_slots(ggml_backend_sched_t sched) {
 
     sched->pf_buf       = NULL;
     sched->pf_ctx       = NULL;
+    sched->pf_all       = NULL;
     sched->pf_slot_size = 0;
     for (int s = 0; s < GGML_SCHED_MAX_PREFETCH; s++) {
         sched->pf_slot[s]         = NULL;
@@ -2198,13 +2224,19 @@ static bool ggml_backend_sched_pf_alloc_slots(ggml_backend_sched_t sched, size_t
     ggml_backend_buffer_clear(sched->pf_buf, 0);
 
     struct ggml_init_params params = {
-        /* .mem_size   = */ GGML_SCHED_MAX_PREFETCH*ggml_tensor_overhead(),
+        /* .mem_size   = */ (GGML_SCHED_MAX_PREFETCH + 1)*ggml_tensor_overhead(),
         /* .mem_buffer = */ NULL,
         /* .no_alloc   = */ true,
     };
     sched->pf_ctx = ggml_init(params);
 
     char * base = (char *) ggml_backend_buffer_get_base(sched->pf_buf);
+
+    sched->pf_all = ggml_new_tensor_1d(sched->pf_ctx, GGML_TYPE_I8, (int64_t) (slot_size*sched->pf_n_slots));
+    ggml_format_name(sched->pf_all, "prefetch_slots");
+    GGML_ASSERT(ggml_backend_tensor_alloc(sched->pf_buf, sched->pf_all, base) == GGML_STATUS_SUCCESS);
+
+    GGML_LOG_INFO("%s: %d prefetch slots of %.2f MiB\n", __func__, sched->pf_n_slots, slot_size/1024.0/1024.0);
     for (int s = 0; s < sched->pf_n_slots; s++) {
         sched->pf_slot[s] = ggml_new_tensor_1d(sched->pf_ctx, GGML_TYPE_I8, (int64_t) slot_size);
         ggml_format_name(sched->pf_slot[s], "prefetch_slot_%d", s);
@@ -2386,12 +2418,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
-    // splits whose host weight is uploaded ahead on the copy backend, in order; the k-th one uses slot k % pf_n_slots
+    // splits whose host weight is uploaded ahead on the copy backend, in order; the k-th one uses pf_width[k] slots
+    // from pf_first[k] on, the slots taken in turn
     std::vector<int> pf_splits;
+    std::vector<int> pf_first;
+    std::vector<int> pf_width;
     if (sched->pf_buf && !sched->callback_eval) {
         for (int i = 0; i < sched->n_splits; i++) {
             const struct ggml_tensor * input = ggml_backend_sched_pf_input(sched, &splits[i]);
-            if (input && ggml_backend_buft_get_alloc_size(sched->bufts[sched->pf_backend_id], input) <= sched->pf_slot_size) {
+            if (input && ggml_backend_buft_get_alloc_size(sched->bufts[sched->pf_backend_id], input) <= sched->pf_slot_size*sched->pf_n_slots) {
                 pf_splits.push_back(i);
             }
         }
@@ -2421,16 +2456,31 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
             pf_splits.resize(n_keep);
         }
+
+        int cur = 0;
+        for (const int i : pf_splits) {
+            const struct ggml_tensor * input = ggml_backend_sched_pf_input(sched, &splits[i]);
+            const size_t size = ggml_backend_buft_get_alloc_size(sched->bufts[sched->pf_backend_id], input);
+            const int    w    = (int) ((size + sched->pf_slot_size - 1)/sched->pf_slot_size);
+            if (cur + w > sched->pf_n_slots) {
+                cur = 0; // the slots of a wide weight are neighbours
+            }
+            pf_first.push_back(cur);
+            pf_width.push_back(w);
+            cur = (cur + w) % sched->pf_n_slots;
+        }
     }
 
     auto pf_upload = [&](size_t k) {
-        const int s = (int) (k % sched->pf_n_slots);
+        const int s0 = pf_first[k];
         const struct ggml_tensor * input = ggml_backend_sched_pf_input(sched, &splits[pf_splits[k]]);
-        if (sched->pf_done_pending[s]) {
-            ggml_backend_event_wait(sched->pf_backend, sched->pf_done[s]);
+        for (int s = s0; s < s0 + pf_width[k]; s++) {
+            if (sched->pf_done_pending[s]) {
+                ggml_backend_event_wait(sched->pf_backend, sched->pf_done[s]);
+            }
         }
-        ggml_backend_tensor_set_async(sched->pf_backend, sched->pf_slot[s], input->data, 0, ggml_nbytes(input));
-        ggml_backend_event_record(sched->pf_ready[s], sched->pf_backend);
+        ggml_backend_tensor_set_async(sched->pf_backend, sched->pf_all, input->data, s0*sched->pf_slot_size, ggml_nbytes(input));
+        ggml_backend_event_record(sched->pf_ready[s0], sched->pf_backend);
     };
 
     size_t pf_next = 0;
@@ -2458,7 +2508,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         } pg { probe, split_backend_id, probe_t0, split_backend };
 
         const bool pf   = pf_next < pf_splits.size() && pf_splits[pf_next] == split_id;
-        const int  pf_s = pf ? (int) (pf_next % sched->pf_n_slots) : -1;
+        const int  pf_s = pf ? pf_first[pf_next] : -1;
 
         ggml_backend_sched_copy_state cst;
         cst.pf_input = pf ? ggml_backend_sched_pf_input(sched, split) : NULL;
@@ -2567,8 +2617,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         if (pf) {
             GGML_ASSERT(cst.pf_cpy != NULL);
-            ggml_backend_event_record(sched->pf_done[pf_s], split_backend);
-            sched->pf_done_pending[pf_s] = true;
+            for (int s = pf_s; s < pf_s + pf_width[pf_next]; s++) {
+                ggml_backend_event_record(sched->pf_done[s], split_backend);
+                sched->pf_done_pending[s] = true;
+            }
 
             // after the launch: an upload from pageable memory blocks the host until it is done
             if (++pf_next < pf_splits.size()) {
