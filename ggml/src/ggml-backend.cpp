@@ -2365,10 +2365,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         pf_upload(0);
     }
 
+    // PROBE (temporary): GGML_SPLIT_TIMES=1 syncs after every split and sums the time per backend
+    static const bool probe = getenv("GGML_SPLIT_TIMES") != NULL;
+    static int64_t probe_us[GGML_SCHED_MAX_BACKENDS] = {0};
+    static int64_t probe_n[GGML_SCHED_MAX_BACKENDS]  = {0};
+    static int64_t probe_graphs = 0;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        const int64_t probe_t0 = probe ? ggml_time_us() : 0;
+        struct probe_guard {
+            bool on; int id; int64_t t0; ggml_backend_t b;
+            ~probe_guard() { if (on) { ggml_backend_synchronize(b); probe_us[id] += ggml_time_us() - t0; probe_n[id]++; } }
+        } pg { probe, split_backend_id, probe_t0, split_backend };
 
         const bool pf   = pf_next < pf_splits.size() && pf_splits[pf_next] == split_id;
         const int  pf_s = pf ? (int) (pf_next % sched->pf_n_slots) : -1;
@@ -2465,6 +2476,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (probe && ++probe_graphs % 200 == 0) {
+        for (int b = 0; b < sched->n_backends; b++) {
+            if (probe_n[b]) {
+                GGML_LOG_INFO("PROBE split times: %-8s %8.2f ms per graph over %lld graphs, %.1f splits per graph\n", ggml_backend_name(sched->backends[b]),
+                        probe_us[b] / 1000.0 / 200, (long long) probe_graphs, probe_n[b] / 200.0);
+            }
+            probe_us[b] = probe_n[b] = 0;
+        }
     }
 
     return GGML_STATUS_SUCCESS;
