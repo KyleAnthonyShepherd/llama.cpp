@@ -180,3 +180,25 @@ Qwen3.6-35B-A3B (unsloth UD-Q4_K_S, MTP n_max 1, `-ehs -1 -epf 2 -fitt 256 -fa o
 Knobs (plan section B, new build, 2 rounds each): `-t 8` 11.79 / 13.30, `-t 8 --poll 100` 13.14 / 13.39, `-t 6 --poll 100` 12.74 / 13.17, `-t 10 --poll 100` 12.77 / 12.72 t/s. `--poll 100` at `-t 8` is the best so far but within the noise; fewer or more threads do not help.
 
 Not done from the handoffs plan: pinned host buffers for split inputs, device copies of the `.scale` tensors (two host-weight uploads per visit remain), a host copy of the cold mask (one more D2H copy per visit). Each is a few us per visit; the CPU expert matmuls (~30 ms per token) still dominate.
+
+## 10. Kyle's Qwen launch flags on Inkling (2026-11-23)
+
+Flags matched to Kyle's Qwen3.6-35B-A3B command (no MTP, mmproj, hydra, loop guard): `-c 4096 --ctx-max 262144 -fa on -ehs -1 -fitt 256 -np 1 -b 8192 -ub 4096 -ubg 512 -epf 2 --expert-heat-decay 0.995 --ctx-checkpoints 8`. Bench: `toolbag/bench/inkling2/run_matched.sh` (code x2, then the 10.6k prompt followed by the code request on one server).
+
+Inkling keeps about the same share of its experts on the GPU as Qwen (12/128 = 9.4% vs 28/256 = 10.9%) and its dense weights are smaller (1266 vs 1961 MiB). What it lost was VRAM elsewhere: `-c 16384` and 4 auto slots (SWA cache 4352 cells = 680 MiB, global 512 MiB) and the default 1 GB fit margin.
+
+Three fork bugs that Qwen never hits (no SWA, uniform expert types), fixed (uncommitted at the time of writing):
+- **The memory was sized for the gen ubatch.** With `-ubg`, `create_memory` got `cparams.n_ubatch` (512), so the SWA cache had 1024 + 512 cells and a 4096 ubatch could not be placed. The server read that as a full context, grew n_ctx to 85k-127k until cudaMalloc failed, then fell back to ub 512: 30 t/s on the 10.6k prompt. Now `n_ubatch_max`.
+- **A growable context grew the SWA cache later.** At `-c 4096` the SWA cache is capped at 4096 cells and grows to 5120 with the base. It moves in one buffer, so the growth measured a 1240 MiB peak, and `ctx_grow_need` held that back from the hot store for good (4 slots after a long prompt, 8 t/s). With `--ctx-max` the SWA cache now starts at full size (`kv_size_max` through `llama_kv_cache_iswa` and `llama_memory_hybrid_iswa`).
+- **Prefetch slots were sized for the largest weight.** The Q8_0 `gate_up` of layers 20-23 (688.5 MiB) set both slots; the NVFP4 ones are 364.5. The slots now take the smallest size with at most 1 in 8 weights wider; a wider one spans neighbouring slots and gives up its overlap (`ggml_backend_sched_pf_need`). Frees 648 MiB during prompts, which is what lets `-ub 4096` fit.
+
+Results, same build, one round each (decode swings +-1 t/s with thermals):
+
+| flags | hot slots | code gen t/s | 10.6k prompt t/s | gen at 10.6k ctx | code after the long prompt |
+|---|---|---|---|---|---|
+| old: `-t 8 -c 16384 -epf 2` (ub 2048 for the long run) | 12 (9) | 12.2 / 12.9 | 399 | 9.8 | 11.4 |
+| matched, `-ubg 512 -ub 4096` | 13 | 14.4 / 12.6 | 478 | 9.8 | 11.9 |
+| matched, `-ubg 32 -ub 4096` | 21 | 15.8 / 14.6 | 484 | 10.7 | 13.2 |
+| matched, `-ubg 32 -ub 2048` | 23 | 13.8 / 14.9 | 392 | 11.3 | 12.8 |
+
+`-ubg 512` costs Inkling ~740 MiB of compute buffer (780 vs 43 MiB at 32) = 6-8 hot slots; Qwen needs 512 for its MTP draft batches, Inkling has no MTP. Best here: Kyle's flags with `-ubg 32`. Still open: a 50-token prompt takes ~4 s in every configuration. Likely cause, not checked: 400 picks is >= 2 per expert, so the prefetch rule uploads all 27.5 GiB of experts for the ubatch instead of running the few tokens on the CPU.
