@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 
 int64_t llama_expert_read_sel_ids(const ggml_tensor * t, std::vector<int32_t> & ids) {
     if (!t || !t->data || t->type != GGML_TYPE_I32) {
@@ -19,8 +20,24 @@ int64_t llama_expert_read_sel_ids(const ggml_tensor * t, std::vector<int32_t> & 
     const int64_t n_tokens      = t->ne[1];
 
     ids.resize(n_expert_used * n_tokens);
-    for (int64_t i = 0; i < n_tokens; ++i) {
-        ggml_backend_tensor_get(t, ids.data() + i*n_expert_used, i*t->nb[1], n_expert_used*sizeof(int32_t));
+
+    const size_t row = n_expert_used*sizeof(int32_t);
+    if (t->nb[0] != sizeof(int32_t)) {
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            for (int64_t j = 0; j < n_expert_used; ++j) {
+                ggml_backend_tensor_get(t, ids.data() + i*n_expert_used + j, i*t->nb[1] + j*t->nb[0], sizeof(int32_t));
+            }
+        }
+    } else if (t->nb[1] == row) {
+        ggml_backend_tensor_get(t, ids.data(), 0, row*n_tokens);
+    } else {
+        // the ids are usually a view of the argsort rows (n_expert ints per token): one read of the whole span,
+        // not one device read per token (2048 tokens x 48 layers took ~1.5 s per ubatch)
+        std::vector<uint8_t> span(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, span.data(), 0, span.size());
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            memcpy(ids.data() + i*n_expert_used, span.data() + i*t->nb[1], row);
+        }
     }
 
     return n_tokens;
