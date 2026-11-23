@@ -1265,6 +1265,17 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     int n_expert_hot_s = params.expert_hot_s;
     int * p_expert_hot_s = params.expert_hot_s == -1 ? &n_expert_hot_s : nullptr;
 
+    // an autofit hot store lends its VRAM to the large batches, so size the fit for the batches the tier serves.
+    // Otherwise a large prompt buffer (e.g. the dense relative bias of inkling2) pushes the dense layers to the CPU.
+    if (params.expert_hot_s == -1 && params.n_ubatch_gen == 0) {
+        const int n_gen = params.expert_tier_max_tokens > 0 ? params.expert_tier_max_tokens : 32;
+        if ((int) cparams.n_ubatch > n_gen) {
+            params.n_ubatch_gen  = n_gen;
+            cparams.n_ubatch_gen = n_gen;
+            COM_INF("-ehs -1 without --ubatch-gen: using --ubatch-gen %d, larger batches borrow the hot store VRAM\n", n_gen);
+        }
+    }
+
     // the draft context is created from the same base params and follows the main context, fit both together
     const bool has_draft = params.speculative.has_dft();
     const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),

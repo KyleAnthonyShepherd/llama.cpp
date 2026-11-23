@@ -2060,6 +2060,7 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
 }
 
 bool llama_context::release_ubatch() {
+    n_ubatch_failed = 0;
     if (cparams.n_ubatch_gen == 0 || cparams.n_ubatch == cparams.n_ubatch_gen) {
         return false;
     }
@@ -2070,7 +2071,23 @@ bool llama_context::restore_ubatch() {
     if (cparams.n_ubatch_gen == 0 || cparams.n_ubatch == cparams.n_ubatch_max) {
         return false;
     }
-    return set_n_ubatch(cparams.n_ubatch_max);
+    return grow_ubatch();
+}
+
+bool llama_context::grow_ubatch() {
+    for (uint32_t n = cparams.n_ubatch_max; n > cparams.n_ubatch_gen; n /= 2) {
+        if (n_ubatch_failed != 0 && n >= n_ubatch_failed) {
+            continue;
+        }
+        if (n <= cparams.n_ubatch) {
+            return false;
+        }
+        if (set_n_ubatch(n)) {
+            return true;
+        }
+        n_ubatch_failed = n;
+    }
+    return false;
 }
 
 int32_t llama_context::refit_expert_hotstore(bool reserve) {
@@ -3189,8 +3206,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // output - goes back to the small one. Prompt tails and image batches output at most one token, so they keep it
     if (cparams.n_ubatch_gen > 0) {
         if (n_tokens_all > cparams.n_ubatch_gen && cparams.n_ubatch != cparams.n_ubatch_max) {
-            set_n_ubatch(cparams.n_ubatch_max);
+            grow_ubatch();
         } else if (n_tokens_all <= cparams.n_ubatch_gen && n_outputs_all == n_tokens_all && cparams.n_ubatch != cparams.n_ubatch_gen) {
+            n_ubatch_failed = 0;
             set_n_ubatch(cparams.n_ubatch_gen);
         }
     }

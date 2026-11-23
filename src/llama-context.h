@@ -111,6 +111,10 @@ struct llama_context {
     bool release_ubatch();
     bool restore_ubatch();
 
+    // switch to the largest ubatch that fits, from n_ubatch_max down by halves; false if none above n_ubatch_gen fits
+    bool grow_ubatch();
+    uint32_t n_ubatch_failed = 0; // smallest large ubatch that did not fit since the last generation step
+
     // smallest free memory of the GPUs this context uses, SIZE_MAX without a GPU
     size_t vram_free() const;
 
