@@ -54,9 +54,14 @@ void llama_expert_tier_reset_graph() {
     g_memo = {};
 }
 
+// a later visit of a shared layer weight (looped layers) holds a whole-tensor view of it
+static ggml_tensor * tier_key(ggml_tensor * w) {
+    return w->view_src && w->view_offs == 0 && w->type == w->view_src->type && ggml_are_same_shape(w, w->view_src) ? w->view_src : w;
+}
+
 bool llama_expert_tier_has(ggml_tensor * w) {
     std::lock_guard<std::mutex> lk(g_mtx);
-    return g_table.find(w) != g_table.end();
+    return g_table.find(tier_key(w)) != g_table.end();
 }
 
 // Raise the limit to n_tokens, or lower it to what MMVQ serves for a weight type that has no MMQ path on its
@@ -131,7 +136,7 @@ ggml_tensor * llama_expert_tier_build(ggml_context * ctx,
     tier_entry ent;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = g_table.find(w);
+        auto it = g_table.find(tier_key(w));
         if (it == g_table.end()) {
             static bool logged = false;
             if (!logged) {

@@ -2514,7 +2514,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
-    res->moe_sel_experts.emplace_back(il, selected_experts);
+    // layers that share their weights (looped models) count their picks on the first layer that holds them
+    int il_w = il;
+    if (il >= 0 && il < (int) model.layers.size() && gate_inp) {
+        for (int j = 0; j < il; ++j) {
+            if (model.layers[j].ffn_gate_inp == gate_inp) {
+                il_w = j;
+                break;
+            }
+        }
+    }
+    res->moe_sel_experts.emplace_back(il_w, selected_experts);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
