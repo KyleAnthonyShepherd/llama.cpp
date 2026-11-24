@@ -1003,6 +1003,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.n_draws != other.cparams.n_draws) {
+            return false;
+        }
+
         if (cparams.mtp_chain != other.cparams.mtp_chain) {
             return false;
         }

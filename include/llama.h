@@ -452,7 +452,8 @@ extern "C" {
         bool  expert_cache_force;      // bypass the CUDA-only hot store guard
         bool  expert_heat_defer;      // count only the accepted prefix of a draft in the heatmap
         int   expert_tier_max_tokens; // max batch the tiered path serves, 0 = built-in default
-        bool  expert_pool_shared;     // hot store slots shared across the layers of a layout group
+        int32_t expert_pool;          // hot store slots: -1 auto (shared when layers repeat), 0 per layer, 1 shared across a layout group
+        int32_t expert_sync;          // hot store re-sync period in tokens, 0 = auto (8 when layers repeat, else 50)
 
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
@@ -1186,6 +1187,9 @@ extern "C" {
     // Set whether to use causal attention or not
     // If set to true, the model will only attend to the past tokens
     LLAMA_API void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn);
+
+    // Block drafters (DSpark): draw only the first n_draws positions of the block, 0 = the whole block
+    LLAMA_API void llama_set_n_draws(struct llama_context * ctx, int32_t n_draws);
 
     // Set ctx's KV cache capacity to n_ctx_new cells, in either direction (rounded up
     // internally to whatever padding the underlying cache requires). Can be called at

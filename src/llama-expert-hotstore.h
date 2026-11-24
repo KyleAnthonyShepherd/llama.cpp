@@ -58,6 +58,10 @@ struct llama_expert_hotstore {
     // hot_s stays the per-layer unit, so the sizing and the VRAM lending code see no change.
     bool shared = false;
 
+    // visits per token of each layer (looped models run some layers several times), empty = 1 each.
+    // In shared mode each group gets the share of the VRAM its layers' visits have.
+    std::vector<int> layer_visits;
+
     struct pool_group {
         std::vector<int>           layers;
         int                        n_slots = 0;
@@ -141,6 +145,11 @@ llama_expert_hotstore(const llama_model * model, int n_layers,
     // allocate the GPU hot store for `hot_s` slots. returns false (and
     // leaves the store disabled) on failure or shortage of VRAM.
     bool allocate(ggml_backend_buffer_type_t gpu_buft);
+
+    // touch every page of the host expert weights from a few threads. A memory-mapped model is in the file cache
+    // after the load (PrefetchVirtualMemory on Windows), but each page still takes a soft fault on its first access:
+    // ~3.4M faults for Inkling 2 Mini, which otherwise land on the first prompt
+    void prefault_host() const;
 
     // copy the top-S expert slices for every layer into the GPU hot store,
     // using the given heatmap for the ranking. one-shot (guarded by is_filled).

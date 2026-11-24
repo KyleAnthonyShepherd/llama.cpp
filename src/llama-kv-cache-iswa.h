@@ -86,6 +86,9 @@ public:
 
     size_t resize_peak_bytes(uint32_t n_new) const override;
 
+    bool   set_ubatch_cells  (uint32_t n_ubatch) override;
+    size_t ubatch_cells_bytes(uint32_t n_ubatch) const override;
+
     bool spill_layers()    override;
     bool unspill_layers(bool force) override;
 
@@ -108,6 +111,12 @@ private:
 
     // what the SWA cache grows to when the base cache grows: the window plus a ubatch, or the base size with --swa-full
     uint32_t size_swa_max = 0;
+
+    // the SWA window of all sequences, and the cells the SWA cache keeps for the current ubatch size (set_ubatch_cells)
+    uint32_t swa_window = 0;
+    uint32_t swa_target = 0;
+
+    uint32_t size_swa_target(uint32_t n_ubatch) const;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;

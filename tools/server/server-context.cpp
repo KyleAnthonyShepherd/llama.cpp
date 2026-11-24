@@ -2594,6 +2594,16 @@ private:
             model_dft = nullptr;
         }
 
+        // below the op-offload threshold a batch the tier does not serve runs every expert on the CPU, so let the hot
+        // store serve up to the threshold: short prompts and prompt chunks between two checkpoints use the hot experts
+        // too (the tier beats the CPU matmul by 15-30% there, PLAN-ngram-mod-expert-cache.md section 16). Above it
+        // the stock path uploads the whole expert tensors, which wins for large batches
+        if (params_base.expert_hot_s != 0 && params_base.expert_tier_max_tokens == 0 && params_base.op_offload_min_batch > 0) {
+            const int32_t n_tier = llama_expert_tier_widen(params_base.op_offload_min_batch);
+            SRV_INF("the expert hot store serves batches up to %d tokens (op-offload threshold %d)\n",
+                    n_tier, params_base.op_offload_min_batch);
+        }
+
         // all heads generating are one batch of n_heads x (1 + draft) tokens. The expert hot store serves batches up to
         // 32 tokens by default, so widen it to that batch where the device has an MMQ path for the weights
         if (n_heads > 0 && params_base.expert_hot_s != 0 && params_base.expert_tier_max_tokens == 0) {

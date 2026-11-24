@@ -155,6 +155,10 @@ public:
     // old size and stays fully usable.
     bool resize(uint32_t n_new) override;
 
+    // shrink an SWA cache to n_new cells: the cells a sequence can still attend to move to the front first, the
+    // others are dropped (find_slot would reuse them anyway). Same limits as resize(), and not for a transposed V
+    bool compact_resize(uint32_t n_new);
+
     size_t resize_peak_bytes(uint32_t n_new) const override;
 
     bool spill_layers()    override;

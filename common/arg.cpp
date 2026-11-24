@@ -3091,19 +3091,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_EXPERT_DWELL"));
     add_opt(common_arg(
-        {"--expert-pool"}, "{layer,shared}",
+        {"--expert-pool"}, "{auto,layer,shared}",
         "expert hot store slot layout: 'layer' gives every layer the same slots, 'shared' pools the slots of the layers "
-        "that share expert tensor types and shapes and gives them to the hottest (layer, expert) pairs (default: layer)",
+        "that share expert tensor types and shapes and gives them to the hottest (layer, expert) pairs; the VRAM of "
+        "each pool follows the visits per token of its layers. 'auto' is shared for models that run layers more than once (default: auto)",
         [](common_params & params, const std::string & value) {
-            if (value == "layer") {
-                params.expert_pool_shared = false;
+            if (value == "auto") {
+                params.expert_pool = -1;
+            } else if (value == "layer") {
+                params.expert_pool = 0;
             } else if (value == "shared") {
-                params.expert_pool_shared = true;
+                params.expert_pool = 1;
             } else {
                 throw std::invalid_argument("invalid value");
             }
         }
     ).set_env("LLAMA_ARG_EXPERT_POOL"));
+    add_opt(common_arg(
+        {"--expert-sync"}, "N",
+        "expert hot store re-sync period in tokens (default: 0 = auto, 8 for models that run layers more than once, else 50)",
+        [](common_params & params, int value) {
+            params.expert_sync = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_SYNC"));
     add_opt(common_arg(
         {"-ehs", "--expert-hot-s"}, "N",
         "-1 = autofit slots from free VRAM, 0 = disabled, N = manual top-N slots. "
@@ -4698,6 +4708,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-adapt"}, "F",
+        string_format("DSpark: pause drafting for 64 tokens while the moving acceptance rate is below F, 0 = off (default: %.2f)", (double)params.speculative.draft.adapt_min),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.adapt_min = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPT"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},

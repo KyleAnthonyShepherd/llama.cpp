@@ -1411,6 +1411,35 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
 
+    // adaptive pausing (--spec-draft-adapt): a sequence whose acceptance falls below the threshold stops drafting for a
+    // while, since a verify of rejected drafts costs more than the plain decode it replaces. Two states only (drafting at
+    // n_max or paused): any other change of the verify size rebuilds the target graph
+    struct adapt_state {
+        float   rate   = 0.5f; // EMA of accepted / proposed
+        int32_t last_n = 0;    // proposals of the draft in flight
+        int32_t n_seen = 0;
+        int32_t paused = 0;    // draft calls left to skip
+    };
+    std::vector<adapt_state> adapt;
+
+    bool adapt_skip(llama_seq_id seq_id) {
+        if (params.adapt_min <= 0.0f) {
+            return false;
+        }
+        auto & a = adapt[seq_id];
+        if (a.paused > 0) {
+            if (--a.paused == 0) {
+                a = {};
+            }
+            return true;
+        }
+        if (a.n_seen >= 8 && a.rate < params.adapt_min) {
+            a.paused = 64;
+            return true;
+        }
+        return false;
+    }
+
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -1447,6 +1476,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
                 sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
+
+        adapt.assign(n_seq, {});
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
@@ -1494,8 +1525,23 @@ public:
         if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             draw_seed[seq_id] = -1;
         }
+        if (seq_id >= 0 && seq_id < (llama_seq_id) adapt.size()) {
+            adapt[seq_id] = {};
+        }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) adapt.size()) {
+            return;
+        }
+        auto & a = adapt[seq_id];
+        if (a.last_n > 0) {
+            a.rate = 0.85f*a.rate + 0.15f*std::min(1.0f, (float) n_accepted / a.last_n);
+            a.n_seen++;
+        }
+        a.last_n = 0;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1513,7 +1559,7 @@ public:
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
-            if (!dp.drafting) {
+            if (!dp.drafting || adapt_skip(seq_id)) {
                 continue;
             }
 
@@ -1543,6 +1589,7 @@ public:
             // the block attention is non-causal: a draft with a markov context decodes the full trained block, then reads n_max of it
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = has_markov_context ? block_size : n_draft + (sample_from_anchor ? 0 : 1);
+            llama_set_n_draws(params.ctx_dft, n_draft);
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1647,6 +1694,12 @@ public:
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
+        }
+
+        // the proposals each sequence actually got, for accept()
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq && seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            adapt[seq_id].last_n = dp.drafting && dp.result ? (int32_t) dp.result->size() : 0;
         }
     }
 };

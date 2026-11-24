@@ -192,6 +192,23 @@ struct llama_memory_i {
         return 0;
     }
 
+    // size a windowed (SWA) cache for ubatches of up to n_ubatch tokens: the window plus the ubatch. A large prompt
+    // ubatch needs it all, decode only the window, so the caller sets it on every ubatch switch. A shrink keeps the
+    // cells a sequence can still attend to. false if it failed, and then the memory stays as it was. The caller
+    // re-reserves its graphs after a change
+    virtual bool set_ubatch_cells(uint32_t n_ubatch) {
+        GGML_UNUSED(n_ubatch);
+
+        return true;
+    }
+
+    // free device memory set_ubatch_cells(n_ubatch) needs on top of what this memory holds now
+    virtual size_t ubatch_cells_bytes(uint32_t n_ubatch) const {
+        GGML_UNUSED(n_ubatch);
+
+        return 0;
+    }
+
     // if data == true, the data buffers will also be cleared together with the metadata
     virtual void clear(bool data) = 0;
 

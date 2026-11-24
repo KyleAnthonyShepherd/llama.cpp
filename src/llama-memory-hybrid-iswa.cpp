@@ -203,6 +203,14 @@ size_t llama_memory_hybrid_iswa::resize_peak_bytes(uint32_t n_new) const {
     return mem_attn->resize_peak_bytes(n_new);
 }
 
+bool llama_memory_hybrid_iswa::set_ubatch_cells(uint32_t n_ubatch) {
+    return mem_attn->set_ubatch_cells(n_ubatch);
+}
+
+size_t llama_memory_hybrid_iswa::ubatch_cells_bytes(uint32_t n_ubatch) const {
+    return mem_attn->ubatch_cells_bytes(n_ubatch);
+}
+
 bool llama_memory_hybrid_iswa::spill_layers() {
     return mem_attn->spill_layers();
 }

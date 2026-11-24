@@ -316,7 +316,16 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     // TODO: without rnn_state the in-graph chain is greedy (argmax); sampling params affect only the final
     //       token pick, not the Markov conditioning path
+    // the caller reads only the first n_draws positions (llama_set_n_draws), the chain stops there
+    const int64_t n_draws_max = g.cparams.n_draws > 0 ? g.cparams.n_draws : INT64_MAX;
+
     for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
+        if (rnn_state && i - i_draft_beg >= n_draws_max) {
+            ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
+            cat      = ggml_concat(ctx0, cat, ggml_cont(ctx0, base_i), 1);
+            cat_draw = ggml_concat(ctx0, cat_draw, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f), 1);
+            continue;
+        }
         ggml_tensor * w1_prev = ggml_get_rows(ctx0, w1, prev); // [R, n_blocks]
         ggml_tensor * markov  = w1_prev;
 

@@ -8,10 +8,13 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <regex>
 #include <string>
+#include <thread>
 
 // matches the weight tensor of an expert tensor, e.g.:
 //   blk.0.ffn_gate_exps.weight
@@ -91,6 +94,71 @@ llama_expert_hotstore::llama_expert_hotstore(
     }
 }
 
+void llama_expert_hotstore::prefault_host() const {
+    // the looped layers of some models view one weight several times, so collect each host range once
+    std::vector<std::pair<const char *, size_t>> ranges;
+    for (const auto & e : entries) {
+        if (!e.src || !e.src->data || !e.src->buffer || !ggml_backend_buffer_is_host(e.src->buffer)) {
+            continue;
+        }
+        ranges.emplace_back((const char *) e.src->data, ggml_nbytes(e.src));
+    }
+    std::sort(ranges.begin(), ranges.end());
+    ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
+
+    // chunks of 64 MiB, taken in turn by the threads
+    const size_t chunk = 64ull << 20;
+    std::vector<std::pair<const char *, size_t>> chunks;
+    size_t total = 0;
+    for (const auto & [p, n] : ranges) {
+        for (size_t off = 0; off < n; off += chunk) {
+            chunks.emplace_back(p + off, std::min(chunk, n - off));
+        }
+        total += n;
+    }
+    if (chunks.empty()) {
+        return;
+    }
+
+    // a model streamed from disk would be read in whole
+    if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        size_t ram_free = 0, ram_total = 0;
+        ggml_backend_dev_memory(cpu, &ram_free, &ram_total);
+        if (ram_total > 0 && total > ram_total/10*9) {
+            LLAMA_LOG_INFO("%s: %.1f GiB of host expert weights is more than 90%% of RAM, not prefaulting\n", __func__,
+                    total/1024.0/1024.0/1024.0);
+            return;
+        }
+    }
+
+    const int64_t t_start_us = ggml_time_us();
+    const int     n_threads  = (int) std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> sink{0};
+    auto work = [&]() {
+        size_t acc = 0;
+        for (size_t i = next++; i < chunks.size(); i = next++) {
+            const volatile char * p = chunks[i].first;
+            for (size_t off = 0; off < chunks[i].second; off += 4096) {
+                acc += (unsigned char) p[off];
+            }
+        }
+        sink += acc;
+    };
+    std::vector<std::thread> threads;
+    for (int i = 1; i < n_threads; i++) {
+        threads.emplace_back(work);
+    }
+    work();
+    for (auto & t : threads) {
+        t.join();
+    }
+
+    LLAMA_LOG_INFO("%s: touched %.1f GiB of host expert weights in %.1f ms (%d threads)\n", __func__,
+            total/1024.0/1024.0/1024.0, (ggml_time_us() - t_start_us)/1000.0, n_threads);
+}
+
 bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     if (hot_s <= 0 || entries.empty()) {
         return false;
@@ -116,8 +184,25 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     // one hot tensor per model expert tensor, hot_s resident slots and nothing reserved -
     // a cold draw's contribution is masked away at the tier output (see the header)
     if (shared) {
+        // the budget of hot_s slots per layer, split over the groups by visits: a slot of a layer visited
+        // v times per token serves v draws, so it is worth v times the VRAM of a slot visited once
+        size_t budget  = 0;
+        double v_total = 0.0;
+        for (const auto & g : groups) {
+            for (int il : g.layers) {
+                budget  += (size_t) hot_s * bytes_per_slot[il];
+                v_total += il < (int) layer_visits.size() ? std::max(layer_visits[il], 1) : 1;
+            }
+        }
         for (auto & g : groups) {
-            g.n_slots = hot_s * (int) g.layers.size();
+            double v = 0.0;
+            for (int il : g.layers) {
+                v += il < (int) layer_visits.size() ? std::max(layer_visits[il], 1) : 1;
+            }
+            const size_t b = bytes_per_slot[g.layers[0]];
+            const int n_max = (int) g.layers.size() * n_experts;
+            g.n_slots = b > 0 ? (int) std::min<double>(n_max, std::floor(budget * (v / v_total) / b)) : 0;
+            g.n_slots = std::max(g.n_slots, std::min(n_max, n_expert_used));
             g.banks.clear();
             for (const entry * e : entries_by_layer[g.layers[0]]) {
                 g.banks.push_back(ggml_new_tensor_3d(ctx.get(), e->src->type, e->src->ne[0], e->src->ne[1], g.n_slots));
@@ -332,8 +417,12 @@ void llama_expert_hotstore::copy_top_s(const llama_expert_heatmap & heatmap) {
         update_luts();
 
         const double plant_ms = (ggml_time_us() - t_plant_us) / 1e3;
-        LLAMA_LOG_INFO("%s: planted %d slots per layer in %zu groups, %zu MiB host->device in %.1f ms (%.2f GiB/s)\n",
-                __func__, hot_s, groups.size(), planted / (1024 * 1024), plant_ms,
+        std::string sizes;
+        for (const auto & g : groups) {
+            sizes += format("%s%d x %d layers", sizes.empty() ? "" : ", ", g.n_slots, (int) g.layers.size());
+        }
+        LLAMA_LOG_INFO("%s: planted %d slots per layer in %zu groups (%s), %zu MiB host->device in %.1f ms (%.2f GiB/s)\n",
+                __func__, hot_s, groups.size(), sizes.c_str(), planted / (1024 * 1024), plant_ms,
                 plant_ms > 0.0 ? (double) planted / (1024.0*1024.0*1024.0) / (plant_ms / 1e3) : 0.0);
         if (getenv("LLAMA_EXPERT_DEBUG")) {
             log_pool("fill");
@@ -512,7 +601,7 @@ void llama_expert_hotstore::plant_static() {
         for (auto & g : groups) {
             for (int k = 0; k < (int) g.layers.size(); k++) {
                 const int il = g.layers[k];
-                for (int ex = 0; ex < hot_s && ex < n_experts; ex++) {
+                for (int ex = 0; ex < hot_s && ex < n_experts && k * hot_s + ex < g.n_slots; ex++) {
                     const int p = k * hot_s + ex;
                     g.owner_layer[p]  = il;
                     g.owner_expert[p] = ex;

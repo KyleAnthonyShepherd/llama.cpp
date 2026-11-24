@@ -77,6 +77,9 @@ public:
 
     size_t resize_peak_bytes(uint32_t n_new) const override;
 
+    bool   set_ubatch_cells  (uint32_t n_ubatch) override;
+    size_t ubatch_cells_bytes(uint32_t n_ubatch) const override;
+
     bool spill_layers()    override;
     bool unspill_layers(bool force) override;
 

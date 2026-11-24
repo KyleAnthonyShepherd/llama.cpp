@@ -582,6 +582,11 @@ llama_context::llama_context(
 
         memory.reset(model.create_memory(params_mem, cparams));
 
+        // decode needs only the SWA window: a large prompt ubatch takes the other SWA cells when it grows
+        if (memory && cparams.n_ubatch_gen > 0 && cparams.n_ubatch == cparams.n_ubatch_gen) {
+            memory->set_ubatch_cells(cparams.n_ubatch);
+        }
+
         if (params.path_kv_mean_center != nullptr) {
             // collect every standard llama_kv_cache the memory module keeps for attention
             // layers. hybrid (recurrent + attention) models keep one for their attention
@@ -757,11 +762,35 @@ llama_context::llama_context(
     }
 
     if (hparams.n_expert > 0 && !cparams.warmup && expert_cache_ok && params.expert_hot_s != 0) {
-        const int sync_period = 50;
+        // visits per token of each layer that holds expert weights: looped models run some layers several times
+        std::vector<int> layer_visits(hparams.n_layer(), 0);
+        for (size_t i = 0; i < model.layers.size(); ++i) {
+            const ggml_tensor * gate_inp = model.layers[i].ffn_gate_inp;
+            size_t j = i;
+            for (size_t k = 0; gate_inp && k < i; ++k) {
+                if (model.layers[k].ffn_gate_inp == gate_inp) {
+                    j = k;
+                    break;
+                }
+            }
+            if (j < layer_visits.size()) {
+                layer_visits[j]++;
+            }
+        }
+        const bool looped = std::any_of(layer_visits.begin(), layer_visits.end(), [](int v) { return v > 1; });
+
+        // the slots follow the visits: a repeated layer's experts are worth more VRAM, and its heat moves faster
+        const bool pool_shared = params.expert_pool < 0 ? looped : params.expert_pool > 0;
+        const int  sync_period = params.expert_sync > 0 ? params.expert_sync : params.expert_sync < 0 ? 0 : looped ? 8 : 50;
         expert_hotstore = std::make_unique<llama_expert_hotstore>(
             &model, hparams.n_layer(), hparams.n_expert, hparams.n_expert_used_max(),
             params.expert_hot_s, sync_period,
-            params.expert_hyst, params.expert_dwell, params.expert_pool_shared);
+            params.expert_hyst, params.expert_dwell, pool_shared);
+        expert_hotstore->layer_visits = layer_visits;
+        if (looped) {
+            LLAMA_LOG_INFO("%s: expert hot store: layers repeat, %s slots, re-sync every %d tokens\n", __func__,
+                    pool_shared ? "pooled" : "per-layer", sync_period);
+        }
         // the GPU hot store is only supported on CUDA. On CPU it buys nothing
         // and on Vulkan it corrupts output (see manuallog section 12).
         // --expert-cache-force (or LLAMA_EXPERT_CACHE_FORCE) overrides the
@@ -780,6 +809,7 @@ llama_context::llama_context(
             }
             expert_hotstore_buft = ggml_backend_get_default_buffer_type(backend.get());
             expert_hotstore->upload_backend = backend.get();
+            expert_hotstore->prefault_host();
             cache_enabled = expert_hotstore->allocate(expert_hotstore_buft);
             break;
         }
@@ -1982,8 +2012,11 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
     size_t scratch     = 0;
     size_t need        = 0;
     size_t pool_mapped = 0;
+    // the SWA cells a larger ubatch needs, on top of the compute buffers
+    const size_t swa_grow = grow && memory ? memory->ubatch_cells_bytes(n_ubatch_new) : 0;
+
     if (grow) {
-        need        = compute_bytes_at(n_ubatch_new, &scratch);
+        need        = compute_bytes_at(n_ubatch_new, &scratch) + swa_grow;
         pool_mapped = gpu ? llama_backend_pool_mapped(gpu) : 0;
 
         // small temporaries of the same ops, e.g. the MMQ stream-k fixup
@@ -2010,6 +2043,12 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
                 store_ctx->reserve_worst_case_graph();
             }
         }
+    }
+
+    // the SWA cache follows the ubatch: a shrink here frees the cells the hot store refit below takes back
+    if (memory && !memory->set_ubatch_cells(n_ubatch_new) && grow) {
+        LLAMA_LOG_WARN("%s: no room for the SWA cells of n_ubatch = %u, staying at %u\n", __func__, n_ubatch_new, n_ubatch_old);
+        return false;
     }
 
     cparams.n_ubatch = n_ubatch_new;
@@ -2046,6 +2085,9 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
         LLAMA_LOG_WARN("%s: no room for the compute buffers of n_ubatch = %u, staying at %u\n", __func__, n_ubatch_new, n_ubatch_old);
 
         cparams.n_ubatch   = n_ubatch_old;
+        if (memory) {
+            memory->set_ubatch_cells(n_ubatch_old);
+        }
         sched_need_reserve = true;
         sched_reserve();
 
@@ -2640,6 +2682,11 @@ void llama_context::set_causal_attn(bool value) {
     cparams.causal_attn = value;
 }
 
+void llama_context::set_n_draws(int32_t n_draws) {
+    // a change only rebuilds the graph (llm_graph_params::allow_reuse compares it)
+    cparams.n_draws = std::max(0, n_draws);
+}
+
 bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
@@ -3214,9 +3261,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     GGML_ASSERT(n_tokens_all <= cparams.n_batch);
 
     // adaptive ubatch: a large batch runs with the large ubatch, and the next generation step - every token an
-    // output - goes back to the small one. Prompt tails and image batches output at most one token, so they keep it
+    // output - goes back to the small one. Prompt tails and image batches output at most one token, so they keep it.
+    // A batch the expert hot store serves stays on the small ubatch and runs as a few small ubatches through the
+    // tier: each extra small ubatch costs one more CPU pass (~0.15 s on Inkling 2 Mini), while the switch shrinks the
+    // hot store and refills it, which re-uploads the kept slots both ways (~0.6 s). Not for a non-causal batch (it
+    // must fit one ubatch) or one where every token is an output (a verify batch runs best in one pass)
+    const bool     split_ok   = cparams.causal_attn && n_outputs_all < n_tokens_all && expert_hotstore && expert_hotstore->hot_s > 0;
+    const uint32_t n_grow_min = std::max<uint32_t>(cparams.n_ubatch_gen, split_ok ? (uint32_t) llama_expert_tier_max_tokens() : 0);
     if (cparams.n_ubatch_gen > 0) {
-        if (n_tokens_all > cparams.n_ubatch_gen && cparams.n_ubatch != cparams.n_ubatch_max) {
+        if (n_tokens_all > n_grow_min && cparams.n_ubatch != cparams.n_ubatch_max) {
             grow_ubatch();
         } else if (n_tokens_all <= cparams.n_ubatch_gen && n_outputs_all == n_tokens_all && cparams.n_ubatch != cparams.n_ubatch_gen) {
             n_ubatch_failed = 0;
@@ -5747,7 +5800,8 @@ llama_context_params llama_context_default_params() {
         /*.expert_cache_force         =*/ false,
         /*.expert_heat_defer          =*/ true,
         /*.expert_tier_max_tokens     =*/ 0,
-        /*.expert_pool_shared         =*/ false,
+        /*.expert_pool                =*/ -1,
+        /*.expert_sync                =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.n_ctx_max                   =*/ 0,
         /*.ctx_grow_factor             =*/ 1.5f,
@@ -5955,6 +6009,10 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
+}
+
+void llama_set_n_draws(llama_context * ctx, int32_t n_draws) {
+    ctx->set_n_draws(n_draws);
 }
 
 int32_t llama_set_n_ctx(llama_context * ctx, uint32_t n_ctx_new) {

@@ -26,6 +26,7 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    int32_t  n_draws            = 0; // block drafters (DSpark): positions the Markov head draws, 0 = the whole block
 
     int32_t  mtp_chain = 0;     // DECODER_MTP: the last mtp_chain ubatch rows run as a chain of draft steps
 

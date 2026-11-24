@@ -186,6 +186,7 @@ struct llama_context {
     bool set_mtp_chain(int32_t n_chain);
     const llama_token * get_mtp_chain(int32_t * n_tokens);
     void set_causal_attn(bool value);
+    void set_n_draws(int32_t n_draws);
     void set_warmup(bool value);
 
     // resize the KV cache to n_ctx_new cells; see llama_set_n_ctx() in llama.h for the

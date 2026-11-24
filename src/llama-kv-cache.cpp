@@ -1438,6 +1438,78 @@ bool llama_kv_cache::resize(uint32_t n_new) {
     return relayout(n_new, plan_placement(n_new, n_new < n_old));
 }
 
+bool llama_kv_cache::compact_resize(uint32_t n_new) {
+    if (n_new >= get_size() || other || n_stream != 1 || v_trans || n_swa == 0) {
+        return resize(n_new);
+    }
+
+    auto & cells = v_cells[0];
+
+    if (cells.used_max_p1() > n_new) {
+        // the cells some sequence can still attend to, in cell order
+        std::vector<uint32_t> keep;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.is_empty(i)) {
+                continue;
+            }
+            for (llama_seq_id s = 0; s < (llama_seq_id) LLAMA_MAX_SEQ; ++s) {
+                if (cells.seq_has(i, s) && !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(s) + 1)) {
+                    keep.push_back(i);
+                    break;
+                }
+            }
+        }
+
+        if (keep.size() > n_new) {
+            LLAMA_LOG_WARN("%s: cannot shrink to %u cells, %zu cells are still in the window\n", __func__, n_new, keep.size());
+            return false;
+        }
+
+        // move the kept rows to the front: keep[j] >= j, so a row is read before anything overwrites it.
+        // Each run of neighbouring cells is one read; the rows go back in one write per tensor
+        std::vector<std::pair<uint32_t, uint32_t>> runs; // [first, last + 1)
+        for (uint32_t i : keep) {
+            if (!runs.empty() && runs.back().second == i) {
+                runs.back().second++;
+            } else {
+                runs.emplace_back(i, i + 1);
+            }
+        }
+
+        std::vector<uint8_t> buf;
+        for (auto & layer : layers) {
+            for (ggml_tensor * t : { layer.k, layer.v }) {
+                if (!t) {
+                    continue;
+                }
+                const size_t row = t->nb[1];
+                buf.resize(keep.size()*row);
+                size_t off = 0;
+                for (const auto & [i0, i1] : runs) {
+                    ggml_backend_tensor_get(t, buf.data() + off, (size_t) i0*row, (size_t) (i1 - i0)*row);
+                    off += (size_t) (i1 - i0)*row;
+                }
+                ggml_backend_tensor_set(t, buf.data(), 0, buf.size());
+            }
+        }
+
+        const llama_kv_cells kept = cells.cp(keep);
+
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i)) {
+                cells.rm(i);
+            }
+        }
+        cells.set(0, kept);
+
+        v_heads[0] = (uint32_t) keep.size();
+
+        LLAMA_LOG_DEBUG("%s: moved %zu cells of the window to the front\n", __func__, keep.size());
+    }
+
+    return resize(n_new);
+}
+
 // Where the movable layers of each device go at n_cells: all on the device, or all in host memory.
 // Nothing in between - a mixed layout keeps the device layers AND makes the scheduler stage the
 // host ones in a VRAM buffer of its own, so on a card that is nearly full it costs more than it
@@ -1598,6 +1670,28 @@ bool llama_kv_cache::relayout(uint32_t n_new, const std::vector<ggml_backend_buf
             LLAMA_LOG_ERROR("%s: failed to create ggml context for layer %zu of the resized kv cache\n", __func__, i);
             return false;
         }
+    }
+
+    // simulated memory (no_alloc): only the sizes change, there is no data to move
+    if (ctxs_bufs.no_alloc) {
+        ctxs_bufs.bufs.clear();
+        for (size_t i = 0; i < layers.size(); ++i) {
+            ctxs_bufs.emplace(std::move(ls[i].ctx), bufts[i], "kv cache");
+
+            layers[i].k = ls[i].k;
+            layers[i].v = ls[i].v;
+
+            layers[i].k_stream[0] = ls[i].k_stream;
+            layers[i].v_stream[0] = ls[i].v_stream;
+        }
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (n_new > n_old) {
+                v_cells[s].grow(n_new);
+            } else if (n_new < n_old) {
+                v_cells[s].shrink(n_new);
+            }
+        }
+        return true;
     }
 
     // V is transposed when flash attention is off: each of the n_embd_v_gqa "rows" is n_cells

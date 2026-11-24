@@ -340,6 +340,8 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    float adapt_min = 0.0f; // DSpark: pause drafting while the acceptance rate is below this (0 = off), see --spec-draft-adapt
+
     bool    chain         = false; // MTP: draft all steps in one decode, see --spec-draft-chain
 
     int32_t vocab_dynamic = 0; // reduced draft LM head, see --spec-draft-vocab-dynamic (0 = off)
@@ -622,7 +624,8 @@ struct common_params {
     bool  expert_cache_force      = false;  // bypass the CUDA-only hot store guard
     bool  expert_heat_defer       = true;   // count only the accepted prefix of a draft in the heatmap
     int   expert_tier_max_tokens  = 0;      // max batch the tiered path serves, 0 = built-in default
-    bool  expert_pool_shared      = false;  // --expert-pool shared: slots shared across the layers of a layout group
+    int   expert_pool             = -1;     // --expert-pool: -1 auto, 0 layer, 1 shared
+    int   expert_sync             = 0;      // --expert-sync: hot store re-sync period in tokens, 0 = auto
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
