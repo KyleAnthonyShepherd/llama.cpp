@@ -1216,8 +1216,139 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// GPT-4o (o200k) as llama-vocab writes it for std::regex, where "upper" and "lower" are letters and marks outside a-z
+// and outside A-Z (a letter outside ASCII is both):
+//   [^\r\n\p{L}\p{N}]?U*Lo+(?:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?U+Lo*(...)?|\p{N}{1,3}|
+//    ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// Same splits as the backtracking regex, without it: MSVC's std::regex runs out of stack on a long run of letters
+static std::vector<size_t> unicode_regex_split_custom_gpt4o(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t beg = start;
+        const size_t end = start + offset;
+        assert(end <= cpts.size());
+        start = end;
+
+        // classes as the collapsed std::regex sees them: ASCII as is, the rest by category
+        auto flags = [&](size_t i) { return unicode_cpt_flags_from_cpt(cpts[i]); };
+        auto is_ws = [&](size_t i) {
+            const uint32_t c = cpts[i];
+            return c < 128 ? (c == ' ' || (c >= '\t' && c <= '\r')) : (bool) flags(i).is_whitespace;
+        };
+        auto is_nl     = [&](size_t i) { return cpts[i] == '\r' || cpts[i] == '\n'; };
+        auto is_letter = [&](size_t i) { return (bool) flags(i).is_letter; };
+        auto is_num    = [&](size_t i) { return (bool) flags(i).is_number; };
+        auto is_lm     = [&](size_t i) { const auto f = flags(i); return f.is_letter || f.is_accent_mark; };
+        auto is_up     = [&](size_t i) { return i < end && is_lm(i) && !(cpts[i] >= 'a' && cpts[i] <= 'z'); };
+        auto is_lo     = [&](size_t i) { return i < end && is_lm(i) && !(cpts[i] >= 'A' && cpts[i] <= 'Z'); };
+        auto is_pre    = [&](size_t i) { return i < end && !is_nl(i) && !is_letter(i) && !is_num(i); };
+        auto is_sym    = [&](size_t i) { return i < end && !is_ws(i) && !is_letter(i) && !is_num(i); };
+
+        auto run = [&](size_t i, auto pred) {
+            size_t n = 0;
+            while (i + n < end && pred(i + n)) {
+                n++;
+            }
+            return n;
+        };
+
+        // U*Lo+ from s: U* backs off one char at a time until Lo+ can start
+        auto letters_1 = [&](size_t s) -> size_t {
+            const size_t k = run(s, is_up);
+            if (is_lo(s + k)) {
+                return s + k + run(s + k, is_lo);
+            }
+            for (size_t j = s + k; j > s; j--) {
+                if (is_lo(j - 1)) {
+                    return j;
+                }
+            }
+            return 0;
+        };
+        // U+Lo* from s
+        auto letters_2 = [&](size_t s) -> size_t {
+            const size_t k = run(s, is_up);
+            return k == 0 ? 0 : s + k + run(s + k, is_lo);
+        };
+        auto contraction = [&](size_t e) -> size_t {
+            if (e + 1 >= end || cpts[e] != '\'') {
+                return e;
+            }
+            auto lc = [&](size_t i) -> uint32_t { return i < end ? unicode_tolower(cpts[i]) : 0; };
+            const uint32_t c1 = cpts[e + 1] < 128 ? lc(e + 1) : 0;
+            const uint32_t c2 = e + 2 < end && cpts[e + 2] < 128 ? lc(e + 2) : 0;
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                return e + 2;
+            }
+            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                return e + 3;
+            }
+            return e;
+        };
+
+        size_t pos = beg;
+        while (pos < end) {
+            size_t e = 0;
+
+            for (auto letters : { +0, +1 }) {
+                auto fn = [&](size_t s) { return letters == 0 ? letters_1(s) : letters_2(s); };
+                if (is_pre(pos) && pos + 1 < end && (e = fn(pos + 1)) > 0) {
+                    break;
+                }
+                if ((e = fn(pos)) > 0) {
+                    break;
+                }
+            }
+            if (e > 0) {
+                e = contraction(e);
+            } else if (is_num(pos)) {
+                e = pos + std::min<size_t>(3, run(pos, is_num));
+            } else if ((cpts[pos] == ' ' && is_sym(pos + 1)) || is_sym(pos)) {
+                const size_t q = cpts[pos] == ' ' && is_sym(pos + 1) ? pos + 1 : pos;
+                e = q + run(q, is_sym);
+                e += run(e, [&](size_t i) { return is_nl(i) || cpts[i] == '/'; });
+            } else if (is_ws(pos)) {
+                const size_t w = run(pos, is_ws);
+                size_t last_nl = 0;
+                for (size_t i = pos; i < pos + w; i++) {
+                    if (is_nl(i)) {
+                        last_nl = i + 1;
+                    }
+                }
+                if (last_nl > 0) {
+                    e = last_nl;
+                } else if (pos + w == end || w == 1) {
+                    e = pos + w;
+                } else {
+                    e = pos + w - 1;
+                }
+            } else {
+                e = pos + 1;
+            }
+
+            bpe_offsets.push_back(e - pos);
+            pos = e;
+        }
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
+
+    static const bool gpt4o_stl = getenv("LLAMA_GPT4O_PRETOK_STL") != nullptr; // A/B: the std::regex path
+    if (!gpt4o_stl && regex_expr ==
+            "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|"
+            "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|"
+            "\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        return unicode_regex_split_custom_gpt4o(text, offsets);
+    }
 
     if (regex_expr == "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)") {
         bpe_offsets = unicode_regex_split_custom_gpt2(text, offsets);
