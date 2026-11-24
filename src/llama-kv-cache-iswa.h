@@ -89,6 +89,12 @@ public:
     bool   set_ubatch_cells  (uint32_t n_ubatch) override;
     size_t ubatch_cells_bytes(uint32_t n_ubatch) const override;
 
+    // size the SWA cache for n_seq sequences at once (a unified cache holds a window per sequence). The hybrid memory
+    // calls it with its state cells, so the window follows the sequences that can run. A shrink that cannot drop the
+    // cells still in a window keeps the cache as it is and returns true
+    bool   set_seq_window  (uint32_t n_seq);
+    size_t seq_window_bytes(uint32_t n_seq) const;
+
     bool spill_layers()    override;
     bool unspill_layers(bool force) override;
 
@@ -112,11 +118,14 @@ private:
     // what the SWA cache grows to when the base cache grows: the window plus a ubatch, or the base size with --swa-full
     uint32_t size_swa_max = 0;
 
-    // the SWA window of all sequences, and the cells the SWA cache keeps for the current ubatch size (set_ubatch_cells)
+    // the SWA window of one sequence, the sequences that hold cells now (set_seq_window), the ubatch of the last
+    // set_ubatch_cells, and the cells the SWA cache keeps for them
     uint32_t swa_window = 0;
+    uint32_t swa_seqs   = 1;
+    uint32_t swa_ubatch = 0;
     uint32_t swa_target = 0;
 
-    uint32_t size_swa_target(uint32_t n_ubatch) const;
+    uint32_t size_swa_target(uint32_t n_ubatch, uint32_t n_seq) const;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;

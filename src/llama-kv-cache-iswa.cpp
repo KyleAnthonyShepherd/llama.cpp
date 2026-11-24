@@ -77,7 +77,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     uint32_t size_swa = GGML_PAD(std::min(std::max(size_base, kv_size_max), hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
 
     size_swa_max = swa_full ? UINT32_MAX : GGML_PAD(hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch, 256);
-    swa_window   = hparams.n_swa*(unified ? n_seq_max : 1);
+    swa_window   = hparams.n_swa;
+    swa_seqs     = unified ? n_seq_max : 1;
+    swa_ubatch   = n_ubatch;
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
@@ -165,8 +167,8 @@ uint32_t llama_kv_cache_iswa::size_swa_for(uint32_t n_new) const {
 }
 
 // the window plus one ubatch, never more than the cache was built with (that size also follows the base context)
-uint32_t llama_kv_cache_iswa::size_swa_target(uint32_t n_ubatch) const {
-    return std::min(GGML_PAD(swa_window + n_ubatch, 256), size_swa_max);
+uint32_t llama_kv_cache_iswa::size_swa_target(uint32_t n_ubatch, uint32_t n_seq) const {
+    return std::min(GGML_PAD(swa_window*(unified ? n_seq : 1) + n_ubatch, 256), size_swa_max);
 }
 
 bool llama_kv_cache_iswa::set_ubatch_cells(uint32_t n_ubatch) {
@@ -175,8 +177,10 @@ bool llama_kv_cache_iswa::set_ubatch_cells(uint32_t n_ubatch) {
         return true; // full-size SWA cache: it follows the base cache
     }
 
+    swa_ubatch = n_ubatch;
+
     // the cache is never larger than the base context it serves
-    const uint32_t n_new = std::min(size_swa_target(n_ubatch), std::max(kv_swa->get_size(), GGML_PAD(kv_base->get_size(), 256)));
+    const uint32_t n_new = std::min(size_swa_target(n_ubatch, swa_seqs), std::max(kv_swa->get_size(), GGML_PAD(kv_base->get_size(), 256)));
     if (n_new == kv_swa->get_size()) {
         swa_target = std::max(swa_target, n_new);
         return true;
@@ -185,13 +189,42 @@ bool llama_kv_cache_iswa::set_ubatch_cells(uint32_t n_ubatch) {
     const bool ok = n_new > kv_swa->get_size() ? kv_swa->resize(n_new) : kv_swa->compact_resize(n_new);
     if (ok) {
         swa_target = n_new;
-        LLAMA_LOG_INFO("%s: SWA cache %u cells for ubatches of %u tokens\n", __func__, n_new, n_ubatch);
+        LLAMA_LOG_INFO("%s: SWA cache %u cells for ubatches of %u tokens, %u sequences\n", __func__, n_new, n_ubatch,
+                unified ? swa_seqs : 1);
     }
     return ok;
 }
 
 size_t llama_kv_cache_iswa::ubatch_cells_bytes(uint32_t n_ubatch) const {
-    const uint32_t n_new = std::min(size_swa_target(n_ubatch), std::max(kv_swa->get_size(), GGML_PAD(kv_base->get_size(), 256)));
+    const uint32_t n_new = std::min(size_swa_target(n_ubatch, swa_seqs), std::max(kv_swa->get_size(), GGML_PAD(kv_base->get_size(), 256)));
+    return n_new > kv_swa->get_size() ? kv_swa->resize_peak_bytes(n_new) : 0;
+}
+
+bool llama_kv_cache_iswa::set_seq_window(uint32_t n_seq) {
+    n_seq = std::max(1u, n_seq);
+    if (!unified || n_seq == swa_seqs) {
+        swa_seqs = n_seq;
+        return true;
+    }
+
+    const uint32_t n_old = swa_seqs;
+    swa_seqs = n_seq;
+    if (set_ubatch_cells(swa_ubatch)) {
+        return true;
+    }
+    if (n_seq > n_old) {
+        swa_seqs = n_old;
+        return false;
+    }
+    // a finished sequence may still hold cells in its window: keep the larger cache until they go
+    return true;
+}
+
+size_t llama_kv_cache_iswa::seq_window_bytes(uint32_t n_seq) const {
+    if (!unified || size_swa_max == UINT32_MAX || kv_swa->get_size() > size_swa_max) {
+        return 0;
+    }
+    const uint32_t n_new = std::min(size_swa_target(swa_ubatch, std::max(1u, n_seq)), std::max(kv_swa->get_size(), GGML_PAD(kv_base->get_size(), 256)));
     return n_new > kv_swa->get_size() ? kv_swa->resize_peak_bytes(n_new) : 0;
 }
 

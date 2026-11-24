@@ -64,7 +64,10 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr
-    )) {}
+    )) {
+    // a unified SWA cache holds a window for each sequence that has a state cell, not for every sequence id
+    mem_attn->set_seq_window(mem_recr->seq_cells());
+}
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
@@ -223,12 +226,21 @@ uint32_t llama_memory_hybrid_iswa::seq_cells() const {
     return mem_recr->seq_cells();
 }
 
+// the SWA window follows the state cells: the sequences that can run at once
 bool llama_memory_hybrid_iswa::seq_reserve(uint32_t n_new) {
-    return mem_recr->seq_reserve(n_new);
+    const uint32_t n_old = mem_recr->seq_cells();
+    if (!mem_recr->seq_reserve(n_new)) {
+        return false;
+    }
+    if (!mem_attn->set_seq_window(n_new)) {
+        mem_recr->seq_reserve(n_old);
+        return false;
+    }
+    return true;
 }
 
 size_t llama_memory_hybrid_iswa::seq_reserve_bytes(uint32_t n_new) const {
-    return mem_recr->seq_reserve_bytes(n_new);
+    return mem_recr->seq_reserve_bytes(n_new) + mem_attn->seq_window_bytes(n_new);
 }
 
 void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
