@@ -202,3 +202,128 @@ Results, same build, one round each (decode swings +-1 t/s with thermals):
 | matched, `-ubg 32 -ub 2048` | 23 | 13.8 / 14.9 | 392 | 11.3 | 12.8 |
 
 `-ubg 512` costs Inkling ~740 MiB of compute buffer (780 vs 43 MiB at 32) = 6-8 hot slots; Qwen needs 512 for its MTP draft batches, Inkling has no MTP. Best here: Kyle's flags with `-ubg 32`. Still open: a 50-token prompt takes ~4 s in every configuration. Likely cause, not checked: 400 picks is >= 2 per expert, so the prefetch rule uploads all 27.5 GiB of experts for the ubatch instead of running the few tokens on the CPU.
+
+## 11. Short prompts and the tools template (2026-11-23)
+
+**Tools broke the chat.** The Inkling templates call `tojson(sort_keys=true, separators=(",", ":"))` on the tool specs, and the jinja engine threw "tojson sort_keys=true not implemented", so every request with tools (the web UI with MCP) failed with a 500. `value_to_json` now sorts the keys at every level like Python's `json.dumps` (byte order of UTF-8 = code point order); tests in `test-jinja` (nested, and insertion order kept without the flag). A `get_weather` request now returns a proper tool call.
+
+**Where a short prompt's time goes.** Section 10's guess (the whole-expert upload) was wrong below 128 tokens: those batches run every expert on the CPU. The server splits a prompt at its checkpoints (start of the last user message, and 4 tokens before the end), so a 43-token prompt is three batches (10 + 29 + 4), each one a CPU pass over the picked cold experts (~0.15 s floor + ~15 ms per token, warm). Three avoidable costs:
+- **Cold first request** (3.6-4.5 s for 43 tokens, 1.05 s warm): the mmapped expert pages are in the file cache (PrefetchVirtualMemory) but each 4 KB page takes a soft fault on first touch, ~3.4M of them; the load-time hot store plant ran at 2.76 GiB/s for the same reason. Now `llama_expert_hotstore::prefault_host` touches the host expert pages from 8 threads before the plant: 14.7 GiB in ~1.0 s, plant 875 -> 270 ms, first request 1.8-2.1 s. Skipped when the experts exceed 90% of RAM.
+- **The ubatch switch.** Any batch over `-ubg` grew the ubatch to 4096, which shrinks the hot store (to 2 slots for 4096) and refills it after. A hot store resize frees the buffer and re-uploads every kept slot from host memory, so a switch costs ~0.6 s both ways whatever its size (32 -> 64 alone took 388 ms for one evicted slot). A causal prompt batch the hot store serves now stays on the small ubatch and runs as several small ubatches through the tier (one more CPU pass each, ~0.15 s). Not for non-causal batches or all-output (verify) batches.
+- **The tier limit.** The rule of `PLAN-ngram-mod-expert-cache.md` 16.2 (tier limit up to the op-offload threshold) had been lost; the server widens the tier to the threshold (128) again when `--expert-tier-max-tokens` is not given. Prompt chunks of 33-128 tokens use the hot slots.
+
+Results, interleaved, `-ubg 32` Kyle flags (old = `--expert-tier-max-tokens 32`, the previous behaviour):
+
+| | old | new |
+|---|---|---|
+| 43-token prompt, first request | 3.6-4.5 s | 1.8-2.1 s (prefault) |
+| 43-token prompt, warm | 1.07-1.10 s | 1.07-1.15 s (no switch either way) |
+| 50-token code prompt | 2.5 / 3.8 s | 1.9 / 1.8 s |
+| 50-token prompt after the 10.6k prompt | 3.6 s | 2.4 s |
+| 149-token tools prompt, warm | 4.0 s | 4.0 s (uploads, unchanged) |
+| 10.6k prompt | 564 t/s | 575 t/s |
+
+Routing the 149-token prompt through the tier instead (`--expert-tier-max-tokens 256`) is no faster warm (4.0 s) and slower cold, so 128 stays. Qwen3.6-35B-A3B with Kyle's flags (`-ubg 512`, MTP, hydra 4), 2 rounds: 44-token prompt after the long one 0.86 -> 0.75 s, cold short prompt slightly faster, long prompt (~1010 t/s), gen and draft acceptance unchanged; prefault 17.1 GiB in 1.6 s.
+
+Still open:
+- The first request decodes at ~11 t/s (18-19 warm) and its prompt is ~0.7 s slower: the hot store starts from a static plant (experts 0..S-1) until the heat has seen a prompt. Fix: persist the heat between runs and plant from it at load.
+- A 129-500-token prompt chunk uploads all experts of every visit (26 GB, looped layers three times): ~3.8 s. Cheaper hot store resizes (VMM-backed store, slice-major, so a shrink unmaps the tail and keeps the rest) would make the large-ubatch switch ~0.5 s cheaper; the upload itself is PCIe-bound.
+- `--mtmd-pack` is not supported for `inkling2_loop` (the server turns it off).
+
+## 12. Profile vs Qwen3.6-35B-A3B, expert traces, MTP (2026-11-23)
+
+Kyle's Inkling flags (`-ubg 32`, 21 hot slots), laptop. Tools in `toolbag/bench/inkling2/`: `sel_analyze.py` / `sel_policy.py` / `sel_predict.py` (replay of `LLAMA_EXPERT_SEL_DUMP` traces), `nsys_run.sh` + `nsys_kernels.py`, `req_story06.json` / `req_code06.json` (Kyle's sampling: temp 0.6, top-k 20, top-p 0.95).
+
+**12.1 The premise.** Inkling's expert store is only 14% smaller than Qwen's (14.7 vs 17.1 GiB): fewer experts (128 vs 256) but each 2.5x bigger. So the same VRAM holds the same share (Inkling 21/128 = 16%, Qwen 35/256 = 14%) and the hit rates match (~57-60% both). Expert bytes per token: Inkling 1.85 GB (48 visits), Qwen 0.57 GB; cold bytes per token 0.74 vs 0.22 GB (3.4x). Decode sends almost nothing over PCIe (~8 MB/token: split inputs and hot store swaps): the cold experts run on the CPU from RAM. Same build, plain decode: Qwen 36.6 t/s, Inkling 15-18 t/s.
+
+**12.2 One Inkling token** (Nsight + `GGML_SPLIT_TIMES`, ~61 ms): GPU 35.6 ms (kernels ~25 ms: dense Q8_0 matvecs 6.1, LM head 1.9, hot experts 5.1, ~6,000 small kernels ~12) then CPU cold experts 25 ms (0.74 GB at ~30 GB/s, the laptop reads 37). GPU busy 37% of the window. The `GGML_SPLIT_TIMES` probe now prints per graph kind (scheduler, nodes, splits).
+
+**12.3 VRAM at decode** (5130 MiB free after Windows): hot store 2471, dense 1346, SWA KV 800 (5120 cells = 1024 + the 4096 ubatch; decode needs ~1056 cells = ~165 MiB), global KV 128, compute 43. The SWA cells kept for the prompt ubatch are ~635 MiB = 5 hot slots idle during decode. `-ctk q8_0 -ctv q8_0` gave only +2 slots (fit margin) and looked slower in one round: not measured enough.
+
+**12.4 Router traces** (1197 decode tokens, story + code; Qwen trace the same way):
+- Loop passes share experts: the 3 passes of a looped layer pick 12.8-14.9 distinct of 24 (pairs overlap 4.0-5.4 of 8; random 0.5). Layer 17 less (18.8).
+- Consecutive tokens overlap 3.6 of 8 per visit (lag 2: 3.1, lag 64: 2.1). Two tokens touch 77% distinct picks, four 59%. Qwen: 2.9 of 8 (random 0.25), 82% / 66%. The note in section 8 ("nearly disjoint picks") was wrong.
+- Top 16 experts of a layer hold 44% of its picks, top 32 65% (Qwen top 32 of 256: 51%).
+- Cold picks are hard to predict before the router runs: the previous pass covers 40% of a pass's cold bytes at 48% precision. Prefetching them to L3 during the GPU phase is not worth it.
+
+**12.5 Hot store policy replay** (`sel_policy.py`, same 2472 MiB budget; RAM = cold reads + swap uploads):
+
+| policy | hit | cold GB/token | RAM GB/token |
+|---|---|---|---|
+| now: same slots per layer, decay 0.995, resync every 50 | 53.8% | 0.846 | 0.854 |
+| same slots, decay 0.98, resync every 8 | 62.3% | 0.687 | 0.718 |
+| pool by heat/byte, decay 0.98, resync every 8 | 69.4% | 0.607 | 0.633 |
+| pool by heat/byte, decay 0.98, resync every token | 71.8% | 0.564 | 0.611 |
+| pool, +628 MiB (SWA cells freed), decay 0.995, sync 50 | 66.9% | 0.654 | 0.662 |
+
+The pool the oracle builds puts ~45 slots in each looped layer, 3-13 in the other NVFP4 layers and 1-2 in the Q8_0 layers 20-23 (visited once, 8.46 MB per expert). Uploading a cold pick at once for the later passes costs more RAM than it saves. Live (`LLAMA_EXPERT_SYNC=N` probe, `LLAMA_EXPERT_HITRATE`, 2 rounds of story06): hit 57.0% now, 60.0% with decay 0.98 + sync 8, 64.3% with that and `--expert-pool shared` (whose Q8_0 group still keeps 21 slots per layer). Decode t/s swung +-1.5 between rounds with thermals, which hides a ~5% change.
+
+**12.6 DSpark step costs** (n_max 1, temp 0.6 story): drafter graph 12.5 ms, inject 0.3 ms, target verify of 2 tokens 96 ms (GPU 44 + CPU 53) vs 61 ms for one token. Acceptance 35% (story), 41-58% (code at 0.6), 46-70% (greedy code).
+- The drafter ran its Markov chain over the whole 8-token block: 7 x a 200,058 x 256 BF16 matvec at 0.94 ms (109 GB/s), plus the LM head over 10 rows (1.85 ms). `LLAMA_DSPARK_DRAWS=N` (probe in `build_dspark_markov_head`) stops the chain after N draws: 12.5 -> 6.6 ms at N = 1. The server reads only n_max draws, so output is unchanged. To do properly: pass n_max to the draft graph.
+- The verify's CPU half doubles: the cold op ran NVFP4 `vec_dot` per (row, token), so each extra token paid the shuffle-bound decode again. `ggml_vec_dot_nvfp4_q8_0_x2` (AVX2) decodes a row once for two tokens, used by `ggml_compute_forward_mul_mat_id_cold` for NVFP4 (`GGML_CPU_NO_NVFP4_X2=1` turns it off). Bit-identical (PPL 6.4561 both, `LLAMA_EXPERT_SYNC=0` for a fixed hot set), perplexity at `-ub 32` 103 -> 81 s. Verify CPU half -6 to -14% (50.3 vs 53.4-58.4 ms). It stays ~2x one token: the two tokens' cold experts are mostly different and RAM bound.
+- Greedy code, both fixes, 2 rounds: plain 17.0 / 16.7 t/s, n_max 1 15.8 / 16.2 (acceptance 46% / 70%), n_max 2 12.3 / 10.8 (35% / 27%). Break-even needs acceptance ~45-50% at n_max 1: per step the drafter (6.6 ms) plus the extra verify cost (+7 ms GPU, +~25 ms CPU) has to be paid back. Qwen's MTP wins because its cold CPU half is ~7 ms and its acceptance ~86%.
+
+**12.7 What others report** (2026-11-23): mainline DSpark (ggml-org#32218, which this branch carries) is an open draft being rewritten. Prose acceptance is low everywhere (ggml-org#32773 on a 16 GB card: French 9-18%, English 18-21%, reasoning 30-55%, code 60-81%); that PR adds adaptive pausing (`LLAMA_SPEC_ADAPT`) and q4_0 draft KV. Unsloth's docs: their older padded-vocab drafter at depth 2 gave 1.24x greedy / 1.15x temp 1 on B200 vs 1.09x / 1.03x for the mainline-format drafter we use; their #405 loads both layouts. Their newer CUDA PRs (#411 short-conv chain, #412 tanh-mul-add / router norm / add+rms_norm, #413 rel bias in vector FA, #414 depth-mix, #415 small-batch MMVF / vector FA, #416 quantize src1 once, #417 MoE vector 4 rows per block, #418 concat) target the ~12 ms/token of small kernels; unsloth reports 1.2-1.6x decode where everything is on the GPU. Not ported.
+
+**12.8 Next, best first:**
+1. Port unsloth #411-#418 (~3k lines, mostly new kernels + tests): the GPU half is per-token work that no hot store change touches.
+2. Hot store: budget per layout group by visits per token (loop layers ~75%, Q8_0 tail ~8%), shared pool, decay ~0.98 and resync every ~8 tokens by default for looped models.
+3. SWA cache: give the prompt-ubatch cells back to the hot store during decode (or measure q8_0 KV properly).
+4. DSpark: draws cap from n_max, adaptive off-switch at low acceptance, try unsloth's older drafter (0.40 GB download + #405 loader). Expect gains on code only.
+
+## 13. Section 12's list, done (2026-11-23, uncommitted)
+
+Kyle's Inkling flags throughout (`-ubg 32 -ehs -1 -epf 2`, mmproj in host memory); the old binaries for A/B are `build-cuda/bin/Release-pre12` (section 12 state: x2 kernel and probes, nothing below).
+
+**13.1 Hot store by visits** (`llama-context.cpp`, `llama-expert-hotstore.*`, `--expert-pool`, `--expert-sync`). The context counts the visits per token of each physical layer (layers whose router tensor repeats). `--expert-pool auto` (new default) pools the slots when layers repeat; each layout group gets the share of the VRAM its layers' visits have (Inkling: NVFP4 layers 0-19 = 44 of 48 visits, Q8_0 layers 20-23 = 4). The pool then hands the slots to the hottest (layer, expert) pairs as before. `--expert-sync 0` (default) re-syncs every 8 tokens when layers repeat, else every 50 as before; `-1` never re-syncs (fixed hot set for A/B). Qwen and other models without repeated layers are unchanged.
+
+**13.2 SWA cells follow the ubatch** (`llama_memory_i::set_ubatch_cells` / `ubatch_cells_bytes`, `llama_kv_cache::compact_resize`, iswa and hybrid-iswa). The SWA cache is window + ubatch; it now has that size for the current ubatch, not the largest. At context creation (gen ubatch 32) it shrinks 5120 -> 1280 cells (800 -> 200 MiB); `set_n_ubatch` grows it before a large ubatch (its bytes count in what the hot store gives up) and shrinks it after, before the hot store refit. A shrink keeps the cells some sequence can still attend to (not SWA-masked for `seq_pos_max + 1`, the same rule `find_slot` and the state writer use), moves them to the front (one read per run of cells, one write per tensor), then resizes. 1280 is the window plus a 32-token ubatch padded to 256; below that the FA kernels' 256-cell stride would not hold. Also works in the fit's no_alloc dry run, so the fit sees the small cache and gives the hot store the room. `LLAMA_SWA_KEEP_FULL=1` keeps the old fixed size (A/B only).
+- Exactness: the compaction kept 1023 cells after the 10.6k prompt (window 1024, the next token sees 1023 + itself). Each mode is deterministic run to run (greedy text identical), shrink vs full differ at token ~17 with chosen-token logprobs within ~0.02. A 977-token prompt where nothing moves (pure resize, no compaction) shows the same size of difference (max 0.10 over 40 tokens), so it comes from the attention running over 1280 instead of 5120 cells, not from the move.
+- Long prompt (10.6k, `--expert-sync -1`): grow 1280 -> 5120 before the 4096 ubatch, back after; hot slots after the prompt 22 (was 17); prompt t/s unchanged (567-575).
+
+**13.3 Drafter cap** (`llama_set_n_draws`, `cparams.n_draws`, part of graph reuse): the DSpark speculative loop sets it to n_max; the Markov chain stops there. Draft graph 12.5 -> 6.6 ms at n_max 1. Replaces the `LLAMA_DSPARK_DRAWS` probe.
+
+**13.4 2-token NVFP4 CPU kernel**: section 12.6, kept.
+
+**13.5 unsloth CUDA PRs**, taken as working-tree changes: #411 (short-conv chain), #412 (tanh-mul-add/sub, router weight normalization, add + rms_norm), #413 (gathered rel bias inside the vector FA, masked-KV chunk skip), #414 (depth mix), #415 (small-batch MMVF / vector FA on Turing+), #417 (MoE vector kernel 4 rows per block, Turing-Ada). Skipped: #416 (src1 quantize cache; conflicts with the fork's quantize fusions, at most ~0.4 ms/token) and #418 (only enabled on Blackwell). Fork adaptations: our `ggml_cuda_should_use_mmvf` signature, `__all_sync` for `ggml_cuda_all`, #412's add+rms_norm kernel renamed `add_rms_norm_vec_f32` (the fork has its own `add_rms_norm_f32`), the depth-mix block placed after the fork's GB10 fusions, test constructor without `q_head_padding`. test-backend-ops CUDA0: ADD_RMS_NORM_FUSE 15/15, CONV_CHAIN_FUSE 44/44, DEPTH_MIX_FUSE 115/115, FA_REL_BIAS_FUSE 91/91, ROW_NORM_DIV_FUSE 25/25, TANH_MUL_ADDSUB_FUSE 36/36, SITU_FUSE 3/3, CLIP_ROWS_FUSE 18/18, MUL_MAT 2668/2668, MUL_MAT_ID 1257/1257, FLASH_ATTN_EXT 4258/4258, FLASH_ATTN_EXT_BANDED 91/91, CONCAT 211/211, RMS_NORM 61/61.
+
+**13.6 The older drafter**: unsloth's root `dspark-Inkling-2-Mini-Q8_0.gguf` is now the mainline file (same sha256 as ours); the old fused layout is `dspark-Inkling-2-Mini-Q8_0_Old.gguf` (0.40 GB, saved in `models/inkling2-mini/unsloth-root/`). Loading it needs unsloth #405's own loader, graph and draft loop (~650 lines on newer upstream plumbing: `embd_state_row`, `t_sampling_all`). Before porting, both drafters ran on #405's own tree (worktree `I:\Kyle_Shepherd\opt-llama-u405`, CPU build), n_max 3, 200 tokens: acceptance greedy code 46.2% / 45.2% (old / mainline), code at 0.6 43.2% / 43.2%, story at 0.6 32.5% / 32.5%; decode 3.7 vs 4.7 t/s (old path slower). Same model in an older layout: not ported. Low prose acceptance is the drafter's, not ours.
+
+**13.7 Adaptive pause** (`--spec-draft-adapt F`, DSpark): EMA (0.15) of accepted / proposed per sequence; after 8 drafts below F, drafting pauses for 64 draft calls, then restarts with a fresh rate. From ggml-org#32773, with its reported bug fixed (the rate is taken against the proposals actually returned). Injection of target features keeps running while paused (`process()`), so the drafter is current when it restarts.
+
+**13.8 Results**, decode t/s, 2 rounds, interleaved:
+
+| | hot slots | story at 0.6 | code at 0.6 |
+|---|---|---|---|
+| old (Release-pre12) | 21 | 16.71 / 14.34 | 12.33 / 12.75 |
+| new, Kyle's flags | 26 | 17.58 / 18.17 | 15.47 / 15.77 |
+
+Attribution, one round each (+-1 t/s), with `LLAMA_EXPERT_HITRATE`:
+
+| new build, flags | slots | hit | story | code |
+|---|---|---|---|---|
+| `--expert-pool layer --expert-sync 50 LLAMA_SWA_KEEP_FULL=1` (CUDA ports only) | 21 | 51.6% | 17.47 | 9.93 |
+| `--expert-pool layer --expert-sync 50` (+ SWA) | 26 | 57.5% | 16.88 | 13.46 |
+| defaults (+ pool, sync 8) | 26 | 68.1% | 17.50 | 15.13 |
+| defaults + `--expert-heat-decay 0.98` | 26 | 71.2% | 18.01 | 17.07 |
+
+The replay (section 12.5) predicted 69-72% for pool + decay 0.98 + fast resync; live 71.2%. Kyle's `--expert-heat-decay 0.995` is the one flag worth changing for Inkling (0.98).
+
+DSpark on the new build, `--expert-heat-decay 0.98`, n_max 1, 2 rounds (the drafter and its KV cost 3 hot slots: 23 instead of 26):
+
+| | code at 0.6 | greedy code | story at 0.6 |
+|---|---|---|---|
+| plain | 19.10 / 17.69 | 17.40 / 17.16 | 17.91 / 18.00 |
+| DSpark n_max 1 | 19.87 / 19.70 (acc 72% / 67%) | 19.41 / 18.57 (75% / 69%) | 17.45 / 17.39 (48% / 50%) |
+| + `--spec-draft-adapt 0.5` | 16.81 / 17.92 | 17.17 / 17.37 | 15.28 / 15.92 |
+
+DSpark now wins on code (+7-10%) and loses ~3% on prose. The pause makes things worse: a paused token still pays the injection of target features and the 3 lost hot slots, so it is slower than plain decode, and at n_max 1 the EMA of 0/1 outcomes dips under 0.5 often even at 75% acceptance. `--spec-draft-adapt` stays off by default. n_max 2 was not retried (section 12.6: the second draft token is rarely accepted).
+
+**13.9 Checks.** Qwen3.6-35B-A3B (Kyle's flags, MTP, hydra 4), old vs new, 2 rounds: code 43.52 / 44.36 / 41.42 / 41.77 vs 44.21 / 39.79 / 44.99 / 41.68 t/s (mean 42.8 vs 42.7), 8.8k prompt 980 / 948 vs 950 / 1018 t/s, acceptance 0.83-0.88 both: no change (it has no repeated layers, so only the CUDA ports reach it). PPL (`-c 512 --chunks 4 -ub 32 -cmoe`, docs text): stock `-ehs 0` 6.4303, `-ehs 16 --expert-pool layer --expert-sync -1` 6.4561 (the same as section 12.6), pooled 6.4332 (the known 0.003-0.025 band of this model).
+
+**13.10 Left / not done:**
+- Kyle's command: `--expert-heat-decay 0.98` instead of 0.995 for Inkling (Qwen unaffected by this note). Nothing else changes; `--expert-pool` and `--expert-sync` default to the looped-model settings.
+- The unsloth #405 worktree `I:\Kyle_Shepherd\opt-llama-u405` (CPU build) and `models/inkling2-mini/unsloth-root/dspark-Inkling-2-Mini-Q8_0_Old.gguf` can go.
+- The Markov head's `markov_w2` matvec (200,058 x 256 BF16) still runs at ~109 GB/s (0.94 ms per draw): a short-row MMVF config would make it ~0.35 ms.
+- Persisting the heat across runs (section 11) is still open; with pool + sync 8 the first reply warms up faster but starts from a static plant.
+- The per-graph-kind `GGML_SPLIT_TIMES` probe is part of the WIP probe commit, drop with it.
