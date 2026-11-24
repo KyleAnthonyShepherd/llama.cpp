@@ -378,3 +378,22 @@ Not fixed: Inkling uses the GPT-4o pre-tokenizer regex, which has no hand-writte
 - `pages_check.py` (geoui triage, 4 Micron CME pages; new `--extra`): Inkling thinks past the 300-token cap even at effort "none", so the replies were empty until a budget was added. With `{"reasoning_budget_tokens": 200, "max_tokens": 600}`: hydra 54.8 s for 4 pages (13.7 s/page) vs 95.3 s single (1.74x); hydra 4/4 boring numbers right, single 3/4 (p173 called not a boring log).
 - With heads the SWA cache does not shrink: on the unified KV it is window x every sequence (5 x 1024 cells), already above the gen target, so the hot store loads 21 slots instead of 26. A rule that counts only the root's window plus the heads' tails would give them back.
 - geoui on Inkling needs `reasoning_effort` next to `enable_thinking` and a thinking budget on its triage / transcription requests (Inkling thinks past short caps otherwise).
+
+## 17. SWA window per running sequence, a real thinking switch (2026-11-24)
+
+**SWA window** (dfa7df92f): a unified SWA cache was sized window x every sequence id (5 x 1024 cells with `--hydra-heads 4`). The hybrid memory now sizes it with its recurrent state cells (`llama_kv_cache_iswa::set_seq_window`, called from `seq_reserve` and at construction): 1 window at idle and for normal requests (1280 cells in decode, 4096 for a long prompt), root + heads while a hydra request runs (4096 cells here, capped by the base context), back to 1 when the server gives the heads' state cells back. A shrink that cannot drop cells still in a window keeps the larger cache. Inkling with `--hydra-heads 4` loads 26 hot slots (was 21). hydra_check / errors as before; heads still part from separate requests only at near ties (gaps 0.034 / 0.057 / 0.127, drift <= 0.09); heads_bench K=1 18.1, K=4 28.9 t/s total (was 17.7 / 27.4); triage 4 pages hydra 54.0 s vs single 102.6 s.
+
+**Thinking off** (08384a43a). Inkling's template ignores `enable_thinking`, and even `reasoning_effort` "none" thinks (7k chars on a page). What works, in three parts:
+- the reasoning budget sampler: budget 0 with a one-token start tag bans the tag from the first token (`never`); the server gives a request budget 0 when thinking is off, no budget is set, and the generation prompt has no start tag (so Qwen, whose thinking-off prompt holds `<think></think>`, is untouched);
+- the Inkling parser: thinking off builds a full grammar of text and tool blocks. The ban alone left the model writing "391391391..." (more answer blocks, no end) or plain thinking text after its own header, which the lazy tool trigger took for a tool name (HTTP 500);
+- `models/templates/Inkling-2-Mini.jinja`: the effort line is 0 when thinking is off (with the source's 0.9 the model wants to think and fights the ban). With thinking on the render is the source's.
+
+Tried first and dropped: a template that ends the prompt with `<|message_model|><|content_text|>` (the reply cannot think, but it also cannot start with a tool call: Inkling then answered "I can check the weather" and stopped).
+
+`toolbag/tests/hydra/think_off_check.py`: thinking off "391" in 5 tokens, no reasoning; on 48 tokens with reasoning; a follow-up after a thinking-off reply reuses the cache (30 cached, 10 new). Tools with thinking off: no HTTP 500, but Inkling answers in words and makes no call (3 of 3 seeds); with thinking on it calls the tool 3 of 3. The grammar allows the call; the model decides on tools in its thinking. For tool use keep thinking on, or `reasoning_effort: "none"` (a short thought).
+
+geoui with thinking off (geoui's own request, `enable_thinking: false`, nothing else):
+- triage, 4 Micron pages: 55 tokens per page, all 8 answers right (single and hydra), 11.4 s/page single, 20.9 s for 4 with heads (vs 13.7 s/page with a 200-token thinking budget);
+- transcription, 7 pages: 85.6% of cells at 137 s/page, 0 thinking chars (boring 58.3 / 98.3 / 88.2 / 96.2, lab 77.9 / 93.5 / 86.6). Thinking on at budget 1500: ~97% on the 6 pages it transcribed, 225 s/page. The 35B thinking off: 94.5% at 43 s/page.
+
+Kyle's Inkling command: add `--chat-template-file I:/Kyle_Shepherd/opt-llama-inkling/models/templates/Inkling-2-Mini.jinja` (thinking off then needs no client change: geoui's `enable_thinking: false`, `reasoning_effort: "none"` at the top level, or `--reasoning off`).
