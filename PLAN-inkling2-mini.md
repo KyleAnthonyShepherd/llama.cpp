@@ -327,3 +327,23 @@ DSpark now wins on code (+7-10%) and loses ~3% on prose. The pause makes things 
 - The Markov head's `markov_w2` matvec (200,058 x 256 BF16) still runs at ~109 GB/s (0.94 ms per draw): a short-row MMVF config would make it ~0.35 ms.
 - Persisting the heat across runs (section 11) is still open; with pool + sync 8 the first reply warms up faster but starts from a static plant.
 - The per-graph-kind `GGML_SPLIT_TIMES` probe is part of the WIP probe commit, drop with it.
+
+## 14. geocrawler on the new build (2026-11-23)
+
+geoui's transcription request through its own client (`toolbag/tests/hydra/run35.py`, 3 example pages in the prompt, cells scored against the template example pages), Kyle's Inkling command (`toolbag/tests/hydra/srvink.sh`, port 8091) with `--expert-heat-decay 0.98`, thinking on, `--budget 1500` (the 35B's best setting, section 14 of PLAN-loop-guard.md). Data in `toolbag/tests/hydra/data/phase2/q35/ink_new_b1500`.
+
+| page | Inkling cells | Inkling s | 35B budget1500 cells | 35B s (mean) |
+|---|---|---|---|---|
+| boring 01 two-line | 95.1% | 217 | 95.2% | 91 |
+| boring 02 four-blow | 97.4% | 258 | 98.3% | |
+| boring 03 one-blow | 98.5% | 216 | 98.5% | |
+| boring 04 gINT style | SKIP (see below) | 136 | 100% | |
+| lab 01 summary | 100% | 243 | 100% | 99 |
+| lab 02 sieve/hydrometer | 100% | 266 | 100% | |
+| lab 03 consolidation | 92.4% | 238 | 95.4% | |
+
+- Same accuracy as the 35B on 6 of 7 pages, at ~2.4x the time per page: ~8k prompt tokens (4 page images) at 180-215 t/s (~38 s), then ~3k tokens at ~16 t/s.
+- Page 04 is one of geoui's own made-up example pages ("Example Engineering Group"); geoui's system prompt says to skip example pages, and Inkling did (`"title": "SKIP: example page"`), the 35B transcribed it. A test artifact, not a miss.
+- geoui's Thinking Off sends `enable_thinking: false`, which the Inkling template ignores: it reads `reasoning_effort` (`"none"` = 0.0). Even at "none" Inkling writes a full transcription in its thinking on these pages (7k chars, no reply within 3000 tokens). The server's `reasoning_budget_tokens` does work on Inkling (thinking cut at the budget, then the JSON), so geoui's Thinking budget is the knob for this model.
+- Without a budget and with no loop guard, page 01 at effort "none" ran past 8.8k tokens; keep a budget (or max_tokens) for Inkling in geoui.
+- Image prompts run at ~200 t/s vs ~575 t/s for text (`--mtmd-pack` is off for `inkling2_loop`): ~15% of a page. Not looked at.
