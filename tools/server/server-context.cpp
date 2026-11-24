@@ -2442,7 +2442,7 @@ private:
                 // scales token input but not embedding input)
                 char arch[64] = {};
                 llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
-                static const std::set<std::string> plain_embd = { "qwen2vl", "qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe" };
+                static const std::set<std::string> plain_embd = { "qwen2vl", "qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "inkling2", "inkling2_loop" };
 
                 const llama_token tok = 0;
                 std::vector<float> row(llama_model_n_embd_inp(model_tgt));
