@@ -993,6 +993,18 @@ static void test_filters(testing & t) {
         "{\"a\": 1, \"b\": 2}"
     );
 
+    test_template(t, "tojson sort_keys=true, nested and built in template order",
+        "{{ {'b': 2, 'a': {'z': [{'y': 1, 'x': 2}], 'c': 3}}|tojson(sort_keys=true, separators=(',', ':')) }}",
+        json::object(),
+        "{\"a\":{\"c\":3,\"z\":[{\"x\":2,\"y\":1}]},\"b\":2}"
+    );
+
+    test_template(t, "tojson keeps the insertion order without sort_keys",
+        "{{ {'b': 2, 'a': 1}|tojson }}",
+        json::object(),
+        "{\"b\": 2, \"a\": 1}"
+    );
+
     test_template(t, "tojson",
         "{{ data|tojson }}",
         {{"data", {{"a", 1}, {"b", json::array({1, 2})}}}},
