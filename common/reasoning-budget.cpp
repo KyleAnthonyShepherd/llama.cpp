@@ -65,6 +65,11 @@ struct common_reasoning_budget_ctx {
     size_t force_pos;         // next position in forced_tokens to force
 
     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
+
+    // the budget closed the reasoning itself: a one-token start tag is not allowed again in this reply. Models whose
+    // forced end leaves the next block open (Inkling 2: <|end_message|><|message_model|>) would start a new thinking
+    // block at once, get a fresh budget, and never answer
+    bool forced = false;
 };
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
@@ -140,6 +145,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             if (match >= 0 || ctx->force_pos >= ctx->forced_tokens.size()) {
                 ctx->state = REASONING_BUDGET_DONE;
                 ctx->end_match = match;
+                ctx->forced = true;
                 COM_TRC("%s", "forced sequence complete, done\n");
             }
             break;
@@ -166,6 +172,20 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
 
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+
+    if (ctx->state == REASONING_BUDGET_DONE && ctx->forced) {
+        for (const auto & seq : ctx->start_matcher.seqs) {
+            if (seq.size() != 1) {
+                continue;
+            }
+            for (size_t i = 0; i < cur_p->size; i++) {
+                if (cur_p->data[i].id == seq[0]) {
+                    cur_p->data[i].logit = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
 
     if (ctx->state != REASONING_BUDGET_FORCING) {
         // passthrough — don't modify logits
@@ -194,6 +214,7 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
     ctx->end_match = -1;
+    ctx->forced = false;
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
