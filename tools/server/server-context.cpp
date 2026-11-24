@@ -160,6 +160,10 @@ struct server_guard_template {
     // generation prompts of the reply that follows, for the chat parser
     std::string gen_on;
     std::string gen_off;
+
+    // the start of an assistant reply with no thinking, when the template has no generation prompt and the model
+    // writes it itself (Inkling 2: <|message_model|><|content_text|>). The reflection's grammar starts after it
+    std::string open_off;
 };
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
@@ -2979,6 +2983,39 @@ private:
                 cut(false, true,  guard_tmpl.pre_think,   guard_tmpl.post_on,  guard_tmpl.gen_on) &&
                 cut(false, false, guard_tmpl.pre_think,   guard_tmpl.post_off, guard_tmpl.gen_off) &&
                 cut(true,  true,  guard_tmpl.pre_content, post,                gen);
+
+            // no generation prompt: the reply's own opening is whatever the template puts before an answer
+            if (guard_tmpl.ok && guard_tmpl.gen_off.empty()) {
+                auto render = [&](bool with_reply) {
+                    common_chat_templates_inputs inputs;
+                    inputs.use_jinja             = chat_params.use_jinja;
+                    inputs.chat_template_kwargs  = chat_params.chat_template_kwargs;
+                    inputs.reasoning_format      = chat_params.reasoning_format;
+                    inputs.enable_thinking       = false;
+                    inputs.add_generation_prompt = false;
+
+                    common_chat_msg user;
+                    user.role    = "user";
+                    user.content = "LGPROBEU";
+                    inputs.messages = { user };
+
+                    if (with_reply) {
+                        common_chat_msg assistant;
+                        assistant.role    = "assistant";
+                        assistant.content = mark_c;
+                        inputs.messages.push_back(assistant);
+                    }
+
+                    return common_chat_templates_apply(chat_params.tmpls.get(), inputs).prompt.str();
+                };
+
+                const std::string p_user  = render(false);
+                const std::string p_reply = render(true);
+                const size_t      pos_c   = p_reply.find(mark_c);
+                if (pos_c != std::string::npos && pos_c >= p_user.size() && p_reply.compare(0, p_user.size(), p_user) == 0) {
+                    guard_tmpl.open_off = p_reply.substr(p_user.size(), pos_c - p_user.size());
+                }
+            }
         } catch (const std::exception & e) {
             SRV_TRC("loop guard: the chat template refused a system message after an assistant message: %s\n", e.what());
             guard_tmpl.ok = false;
@@ -2990,6 +3027,9 @@ private:
             SRV_INF("loop guard: note framing, after content:  '%s'\n", guard_escape(guard_tmpl.pre_content).c_str());
             SRV_INF("loop guard: note framing, next reply:     '%s'\n", guard_escape(guard_tmpl.post_on).c_str());
             SRV_INF("loop guard: note framing, no thinking:    '%s'\n", guard_escape(guard_tmpl.post_off).c_str());
+            if (!guard_tmpl.open_off.empty()) {
+                SRV_INF("loop guard: no generation prompt, reflection opens with: '%s'\n", guard_escape(guard_tmpl.open_off).c_str());
+            }
         }
 
         return guard_tmpl.ok;
@@ -3707,7 +3747,7 @@ private:
             "If the task cannot be done as asked (the clues contradict each other, or the data is missing or unreadable), tell it to say so in its answer instead of forcing a result.",
             g.evidence);
 
-        const llama_tokens add = common_tokenize(vocab, guard_frame(slot, prompt, false), false, true);
+        const llama_tokens add = common_tokenize(vocab, guard_frame(slot, prompt, false) + guard_tmpl.open_off, false, true);
 
         server_task next(SERVER_TASK_TYPE_COMPLETION);
 
