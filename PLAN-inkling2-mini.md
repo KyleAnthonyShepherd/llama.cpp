@@ -347,3 +347,23 @@ geoui's transcription request through its own client (`toolbag/tests/hydra/run35
 - geoui's Thinking Off sends `enable_thinking: false`, which the Inkling template ignores: it reads `reasoning_effort` (`"none"` = 0.0). Even at "none" Inkling writes a full transcription in its thinking on these pages (7k chars, no reply within 3000 tokens). The server's `reasoning_budget_tokens` does work on Inkling (thinking cut at the budget, then the JSON), so geoui's Thinking budget is the knob for this model.
 - Without a budget and with no loop guard, page 01 at effort "none" ran past 8.8k tokens; keep a budget (or max_tokens) for Inkling in geoui.
 - Image prompts run at ~200 t/s vs ~575 t/s for text (`--mtmd-pack` is off for `inkling2_loop`): ~15% of a page. Not looked at.
+
+## 15. --mtmd-pack and the loop guard on Inkling (2026-11-23)
+
+**--mtmd-pack** (0dc877e16): `inkling2` / `inkling2_loop` added to the server's list (plain table rows in, causal image decode). geoui's page request (4 page images, 9610 tokens): 20.2-20.9 s packed vs 45.8-54.4 s unpacked. First 21 greedy tokens equal, chosen-token logprobs within 0.16 (batch shape). geoui page 01 at budget 1500 over 3 seeds: packed 57.6 / 94.4 / 80.6%, unpacked 95.1 / 53.5 / 78.5% (the page is noisy for Inkling at temp 0.3, packing is not the cause). Harness `toolbag/tests/hydra/pack_check.py`.
+
+**Loop guard** (`--loop-guard reflect`, no template file needed: the stock template renders a late system message in place; the startup probe passes). Two fixes:
+- e8c0538e4, the real geoui runaway: the reasoning budget forces `<|end_message|><|message_model|>`, Inkling then opened a new `<|content_thinking|>` block, the budget re-armed, and the reply thought forever in 1500-token slices (41k tokens on page 01 seed 2). The guard never saw it (slow re-reading of the page, word novelty ~0.39). Now a forced end bans a one-token start tag for the rest of the reply; a natural end still re-arms. Same seed: 284 s, 3.6k thinking chars, complete JSON. (`test-reasoning-budget` is not built on Windows shared builds.)
+- 2609c017a, the reflection: Inkling's template has no generation prompt, so the reflection's grammar started right after the system turn and the model copied the instructions ("NOTE: You are not the assistant. Do not do the task yourself") into the note it then received. The probe now reads the reply opening (`<|message_model|><|content_text|>`) from the template and prefills it when the generation prompt is empty.
+
+Rig (`toolbag/tests/loop_guard/run.py`, reflect, Kyle's Inkling flags, decay 0.98):
+
+| task | result |
+|---|---|
+| liar | trip in thinking at 2176 (novelty 0.06), sensible reflection, answered at 3094 tokens, follow-up cache 3247 tokens |
+| count_the, autogram | no trip, answered (7068 / 1381 tokens) |
+| img_dots | no trip, thought to the 6000 cap (counting reads as progress) |
+| code (healthy), 12000 cap | reflect: trip at 4011, 4516 answer chars at the cap; log only: 6 would-be trips, 1253 answer chars at the cap |
+| count_chars | HTTP 400 before generation: see below |
+
+Not fixed: Inkling uses the GPT-4o pre-tokenizer regex, which has no hand-written splitter and goes through `std::regex`; MSVC's runs out of stack on a long run of letters (count_chars' 420-letter string, also hashes or base64), and the request fails with 400 on Windows. Upstream has no splitter for it either; Kimi-K2's (`unicode_regex_split_custom_kimi_k2`) is the closest to adapt.
