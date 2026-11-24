@@ -70,6 +70,10 @@ struct common_reasoning_budget_ctx {
     // forced end leaves the next block open (Inkling 2: <|end_message|><|message_model|>) would start a new thinking
     // block at once, get a fresh budget, and never answer
     bool forced = false;
+
+    // budget 0 with a one-token start tag, and no reasoning open: the start tag is banned from the first token, so
+    // a template that cannot turn thinking off (Inkling 2) still gets a reply with no thinking block
+    bool never = false;
 };
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
@@ -208,13 +212,13 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
 
 static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
-    ctx->state = REASONING_BUDGET_IDLE;
+    ctx->state = ctx->never ? REASONING_BUDGET_DONE : REASONING_BUDGET_IDLE;
     ctx->remaining = ctx->budget;
     ctx->start_matcher.reset();
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
     ctx->end_match = -1;
-    ctx->forced = false;
+    ctx->forced = ctx->never;
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
@@ -264,19 +268,29 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         initial_state = REASONING_BUDGET_FORCING;
     }
 
+    const bool never = initial_state == REASONING_BUDGET_IDLE && budget <= 0 &&
+        std::any_of(start_seqs.begin(), start_seqs.end(), [](const llama_tokens & seq) { return seq.size() == 1; });
+    if (never) {
+        initial_state = REASONING_BUDGET_DONE;
+    }
+
+    auto * ctx = new common_reasoning_budget_ctx {
+        /* .vocab         = */ vocab,
+        /* .start_matcher = */ token_matcher(start_seqs),
+        /* .end_matcher   = */ token_matcher(end_seqs),
+        /* .forced_tokens = */ forced_tokens,
+        /* .budget        = */ budget,
+        /* .remaining     = */ budget,
+        /* .state         = */ initial_state,
+        /* .force_pos     = */ 0,
+        /* .end_match     = */ -1,
+    };
+    ctx->forced = never;
+    ctx->never  = never;
+
     return llama_sampler_init(
         /* .iface = */ &common_reasoning_budget_i,
-        /* .ctx   = */ new common_reasoning_budget_ctx {
-            /* .vocab         = */ vocab,
-            /* .start_matcher = */ token_matcher(start_seqs),
-            /* .end_matcher   = */ token_matcher(end_seqs),
-            /* .forced_tokens = */ forced_tokens,
-            /* .budget        = */ budget,
-            /* .remaining     = */ budget,
-            /* .state         = */ initial_state,
-            /* .force_pos     = */ 0,
-            /* .end_match     = */ -1,
-        }
+        /* .ctx   = */ ctx
     );
 }
 

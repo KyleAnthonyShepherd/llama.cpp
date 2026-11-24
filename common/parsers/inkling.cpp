@@ -100,6 +100,11 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
     auto use_tools           = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
+    // the template ignores enable_thinking and the model opens its own blocks: with thinking off a full grammar keeps
+    // every block a text or a tool call. Banning the thinking token alone leaves the model writing its thinking as
+    // plain text after the header, or a junk token that the tool trigger takes for a tool name
+    auto thinking_off        = !inputs.enable_thinking && !inputs.has_continuation();
+
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto header = p.literal(HEADER);
         auto end    = p.literal(END);
@@ -111,10 +116,13 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
 
         if (has_response_format) {
             auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+            if (thinking_off) {
+                return header + p.literal(TEXT) + response_format + end;
+            }
             return p.zero_or_more(header + thinking) + header + p.literal(TEXT) + response_format + end;
         }
 
-        auto blocks = p.zero_or_more(header + (thinking | text));
+        auto blocks = p.zero_or_more(header + (thinking_off ? text : (thinking | text)));
 
         if (!use_tools) {
             return blocks;
@@ -142,8 +150,8 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
         return blocks + p.optional(tool_calls);
     });
 
-    if (has_response_format || use_tools) {
-        data.grammar_lazy = !has_response_format && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    if (has_response_format || use_tools || thinking_off) {
+        data.grammar_lazy = !has_response_format && !thinking_off && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder, data.grammar_lazy);
         });

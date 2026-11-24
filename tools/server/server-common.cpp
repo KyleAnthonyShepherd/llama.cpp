@@ -1619,6 +1619,13 @@ json oaicompat_chat_params_parse(
             reasoning_budget = opt.reasoning_budget;
         }
 
+        // thinking off, and the template cannot say so (Inkling 2 ignores enable_thinking: the model opens its own
+        // thinking block): a budget of 0 bans the start tag, see common_reasoning_budget_init
+        if (!inputs.enable_thinking && reasoning_budget < 0 && !out_session.thinking_start_tag().empty() &&
+                out_session.generation_prompt().find(out_session.thinking_start_tag()) == std::string::npos) {
+            reasoning_budget = 0;
+        }
+
         if (!out_session.thinking_end_tags().empty()) {
             llama_params["reasoning_budget_tokens"] = reasoning_budget;
             llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
