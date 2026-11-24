@@ -1527,6 +1527,7 @@ void llm_graph_result::reset() {
     inputs.clear();
     fused_nodes.clear();
     moe_sel_experts.clear();
+    moe_sel_x.clear();
 
     // the expert tier caches per-layer tensors that live in ctx_compute, replaced below
     llama_expert_tier_reset_graph();
@@ -2547,6 +2548,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
     res->moe_sel_experts.emplace_back(il_w, selected_experts);
+    static const bool x_dump = getenv("LLAMA_EXPERT_X_DUMP") != nullptr; // PROBE
+    if (x_dump && cur->type == GGML_TYPE_F32) {
+        ggml_set_output(cur);
+        res->moe_sel_x.emplace_back(il_w, cur);
+    }
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented

@@ -2910,6 +2910,32 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             expert_cold_n_tokens = (int32_t) expert_heat_held.n_tokens;
         }
     }
+    // PROBE LLAMA_EXPERT_X_DUMP=<file>: router inputs and picks of every MoE visit.
+    // record: i32 n_tokens, n_visits, n_embd, n_used, then per visit i32 il, rows, rows x n_embd f32, rows x n_used i32
+    if (!res->moe_sel_x.empty() && res->moe_sel_x.size() == res->moe_sel_experts.size()) {
+        static FILE * xf = fopen(getenv("LLAMA_EXPERT_X_DUMP"), "ab");
+        llama_expert_sel sel;
+        if (xf) {
+            synchronize();
+            llama_expert_read_sel(res->moe_sel_experts, sel);
+        }
+        if (xf && sel.layers.size() == res->moe_sel_x.size()) {
+            const ggml_tensor * x0 = res->moe_sel_x[0].second;
+            const int32_t hdr[4] = { (int32_t) x0->ne[1], (int32_t) res->moe_sel_x.size(), (int32_t) x0->ne[0], (int32_t) sel.n_expert_used };
+            fwrite(hdr, sizeof(int32_t), 4, xf);
+            std::vector<float> buf;
+            for (size_t v = 0; v < res->moe_sel_x.size(); ++v) {
+                const auto & [il, t] = res->moe_sel_x[v];
+                buf.resize(ggml_nelements(t));
+                ggml_backend_tensor_get(t, buf.data(), 0, ggml_nbytes(t));
+                const int32_t l[2] = { il, (int32_t) t->ne[1] };
+                fwrite(l, sizeof(int32_t), 2, xf);
+                fwrite(buf.data(), sizeof(float), buf.size(), xf);
+                fwrite(sel.layers[v].second.data(), sizeof(int32_t), sel.layers[v].second.size(), xf);
+            }
+            fflush(xf);
+        }
+    }
     if (expert_heatmap && expert_hotstore) {
         if (!expert_hotstore->is_filled) {
             expert_hotstore->copy_top_s(*expert_heatmap);
