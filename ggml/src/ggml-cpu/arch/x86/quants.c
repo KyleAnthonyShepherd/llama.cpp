@@ -1247,6 +1247,59 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+#if defined(__AVX2__)
+// one NVFP4 row against two Q8_0 rows: the 4-bit decode (shuffle bound) is done once for both
+void ggml_vec_dot_nvfp4_q8_0_x2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy0, const void * GGML_RESTRICT vy1) {
+    assert(n % QK_NVFP4 == 0);
+
+    const block_nvfp4 * GGML_RESTRICT x  = vx;
+    const block_q8_0  * GGML_RESTRICT y0 = vy0;
+    const block_q8_0  * GGML_RESTRICT y1 = vy1;
+
+    const int nb = n / QK_NVFP4;
+
+    const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_fp4);
+    const __m128i m4b  = _mm_set1_epi8(0x0f);
+    const __m256i mone = _mm256_set1_epi16(1);
+
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ib++) {
+        const __m128i q4bits_01 = _mm_loadu_si128((const __m128i *)(x[ib].qs + 0));
+        const __m128i q4bits_23 = _mm_loadu_si128((const __m128i *)(x[ib].qs + 16));
+
+        const __m128i q4_01_lo = _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_01, m4b));
+        const __m128i q4_01_hi = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_01, 4), m4b));
+        const __m128i q4_23_lo = _mm_shuffle_epi8(values128, _mm_and_si128(q4bits_23, m4b));
+        const __m128i q4_23_hi = _mm_shuffle_epi8(values128, _mm_and_si128(_mm_srli_epi16(q4bits_23, 4), m4b));
+
+        const __m256i q4_01 = MM256_SET_M128I(_mm_unpackhi_epi64(q4_01_lo, q4_01_hi), _mm_unpacklo_epi64(q4_01_lo, q4_01_hi));
+        const __m256i q4_23 = MM256_SET_M128I(_mm_unpackhi_epi64(q4_23_lo, q4_23_hi), _mm_unpacklo_epi64(q4_23_lo, q4_23_hi));
+        const __m256i a01   = _mm256_sign_epi8(q4_01, q4_01);
+        const __m256i a23   = _mm256_sign_epi8(q4_23, q4_23);
+
+        const float d0 = GGML_CPU_UE4M3_TO_FP32(x[ib].d[0]);
+        const float d1 = GGML_CPU_UE4M3_TO_FP32(x[ib].d[1]);
+        const float d2 = GGML_CPU_UE4M3_TO_FP32(x[ib].d[2]);
+        const float d3 = GGML_CPU_UE4M3_TO_FP32(x[ib].d[3]);
+
+#define NVFP4_X2_ACC(y, acc) { \
+            const __m256i p_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a01, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)y[2*ib + 0].qs), q4_01)), mone); \
+            const __m256i p_2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a23, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)y[2*ib + 1].qs), q4_23)), mone); \
+            const float dy0 = GGML_CPU_FP16_TO_FP32(y[2*ib].d); \
+            const float dy1 = GGML_CPU_FP16_TO_FP32(y[2*ib + 1].d); \
+            acc = _mm256_fmadd_ps(_mm256_set_m128(_mm_set1_ps(d1*dy0), _mm_set1_ps(d0*dy0)), _mm256_cvtepi32_ps(p_1), acc); \
+            acc = _mm256_fmadd_ps(_mm256_set_m128(_mm_set1_ps(d3*dy1), _mm_set1_ps(d2*dy1)), _mm256_cvtepi32_ps(p_2), acc); }
+
+        NVFP4_X2_ACC(y0, acc0)
+        NVFP4_X2_ACC(y1, acc1)
+#undef NVFP4_X2_ACC
+    }
+    s[0] = hsum_float_8(acc0);
+    s[1] = hsum_float_8(acc1);
+}
+#endif
+
 void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

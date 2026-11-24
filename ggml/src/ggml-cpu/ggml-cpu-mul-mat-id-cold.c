@@ -7,6 +7,7 @@
 #include "ggml-cpu.h"
 #include "ops.h"
 #include "ggml-cpu-mul-mat-id-cold.h"
+#include "quants.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -20,6 +21,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <stdlib.h>
 
 #if defined(_WIN32)
 
@@ -50,6 +52,43 @@ static LONG atomic_fetch_add_explicit(atomic_int * ptr, LONG inc, memory_order m
 
 #else // clang
 #include <stdatomic.h>
+#endif
+
+#if defined(__AVX2__)
+// rows [ir0_start, ir0_end) of one NVFP4 expert against its tokens [ir1_start, ir1_end), two tokens per weight decode
+static void mul_mat_id_cold_chunk_nvfp4_x2(
+        struct ggml_tensor * dst, const struct ggml_tensor * src0,
+        int64_t ir0_start, int64_t ir0_end, int64_t ir1_start, int64_t ir1_end,
+        const char * src0_cur, const struct mmid_row_mapping * matrix_rows, size_t row_size, const void * wdata) {
+    const int64_t ne00 = src0->ne[0];
+    const size_t  nb01 = src0->nb[1];
+    const int64_t ne11 = dst->src[1]->ne[1];
+
+    ggml_vec_dot_t const vec_dot = ggml_get_type_traits_cpu(GGML_TYPE_NVFP4)->vec_dot;
+
+    for (int64_t ir1 = ir1_start; ir1 < ir1_end; ir1 += 2) {
+        const int64_t n1 = MIN(2, ir1_end - ir1);
+        const char * col[2];
+        float      * dcol[2];
+        for (int64_t k = 0; k < n1; ++k) {
+            const struct mmid_row_mapping m = matrix_rows[ir1 + k];
+            col[k]  = (const char *) wdata + ((m.i1 % ne11) + m.i2*ne11)*row_size;
+            dcol[k] = (float *) ((char *) dst->data + m.i1*dst->nb[1] + m.i2*dst->nb[2]);
+        }
+        if (n1 == 2) {
+            for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                float r[2];
+                ggml_vec_dot_nvfp4_q8_0_x2(ne00, r, src0_cur + ir0*nb01, col[0], col[1]);
+                dcol[0][ir0] = r[0];
+                dcol[1][ir0] = r[1];
+            }
+        } else {
+            for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                vec_dot(ne00, &dcol[0][ir0], 0, src0_cur + ir0*nb01, 0, col[0], 0, 1);
+            }
+        }
+    }
+}
 #endif
 
 void ggml_compute_forward_mul_mat_id_cold(
@@ -178,6 +217,15 @@ void ggml_compute_forward_mul_mat_id_cold(
 
     ggml_barrier(params->threadpool);
 
+#if defined(__AVX2__)
+    // src1 is always converted to Q8_0 rows in wdata here
+    static int x2_off = -1;
+    if (x2_off < 0) {
+        x2_off = getenv("GGML_CPU_NO_NVFP4_X2") != NULL;
+    }
+    const bool use_x2 = !x2_off && type == GGML_TYPE_NVFP4 && src1->type != vec_dot_type;
+#endif
+
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
         if (cne1 == 0) {
@@ -223,6 +271,12 @@ void ggml_compute_forward_mul_mat_id_cold(
             const int64_t ir1_start = dr1 * ith1;
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
+#if defined(__AVX2__)
+            if (use_x2 && ir1_end - ir1_start >= 2) {
+                mul_mat_id_cold_chunk_nvfp4_x2(dst, src0, ir0_start, ir0_end, ir1_start, ir1_end,
+                        src0_cur, &MMID_MATRIX_ROW(cur_a, 0), row_size, wdata);
+            } else
+#endif
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1,
                 ir0_start, ir0_end, ir1_start, ir1_end,
