@@ -171,7 +171,7 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     // a no_alloc context just for the hot tensor metadata
     // (also holds the per-layer LUT/mask tensors created below)
     ggml_init_params params = {
-        /*.mem_size   =*/ ggml_tensor_overhead() * (entries.size() + 4 * n_layers),
+        /*.mem_size   =*/ ggml_tensor_overhead() * (2 * entries.size() + 4 * n_layers),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -179,6 +179,28 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     if (!ctx) {
         LLAMA_LOG_ERROR("%s: hot store: failed to create ggml context\n", __func__);
         return false;
+    }
+
+    // fetch lane staging: one tensor of n_fetch slots per expert tensor shape, paid for from the slot budget
+    const int n_fetch = llama_expert_tier_fetch_slots();
+    // keyed by role too: gate and up of one FFN have the same shape but need their own slots
+    auto stage_key = [](const ggml_tensor * src) {
+        const char * n = ggml_get_name(src);
+        const int64_t role = strstr(n, "gate_up") ? 0 : strstr(n, "down") ? 1 : strstr(n, "gate") ? 2 : 3;
+        return std::array<int64_t, 4> { (int64_t) src->type, src->ne[0], src->ne[1], role };
+    };
+    std::map<std::array<int64_t, 4>, ggml_tensor *> stages;
+    size_t stage_bytes = 0;
+    if (n_fetch > 0) {
+        for (const auto & e : entries) {
+            const auto key = stage_key(e.src);
+            if (stages.find(key) == stages.end()) {
+                ggml_tensor * t = ggml_new_tensor_3d(ctx.get(), e.src->type, e.src->ne[0], e.src->ne[1], n_fetch);
+                ggml_format_name(t, "expert_fetch_stage_%d", (int) stages.size());
+                stages[key] = t;
+                stage_bytes += ggml_nbytes(t);
+            }
+        }
     }
 
     // one hot tensor per model expert tensor, hot_s resident slots and nothing reserved -
@@ -194,6 +216,7 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
                 v_total += il < (int) layer_visits.size() ? std::max(layer_visits[il], 1) : 1;
             }
         }
+        budget = budget > stage_bytes ? budget - stage_bytes : 0;
         for (auto & g : groups) {
             double v = 0.0;
             for (int il : g.layers) {
@@ -218,6 +241,11 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
         }
         slot_map.assign((size_t) n_layers * n_experts, -1);
     } else {
+        if (stage_bytes > 0) {
+            const size_t per = bytes_per_slot_total();
+            const int give = per > 0 ? (int) ((stage_bytes + per - 1) / per) : 0;
+            hot_s = std::max(std::min(n_experts, n_expert_used), hot_s - give);
+        }
         for (auto & e : entries) {
             e.dst = ggml_new_tensor_3d(ctx.get(), e.src->type, e.src->ne[0], e.src->ne[1], hot_s);
         }
@@ -267,6 +295,13 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     for (const auto & e : entries) {
         const auto & L = luts[e.layer_idx];
         llama_expert_tier_register(e.src, e.dst, L.hot_lut, L.cold_mask);
+        if (n_fetch > 0) {
+            llama_expert_tier_register_stage(e.src, stages.at(stage_key(e.src)), upload_backend);
+        }
+    }
+    if (n_fetch > 0) {
+        LLAMA_LOG("%s: expert fetch lane: %d staging slots per expert shape, %zu shapes, %.1f MiB\n",
+                __func__, n_fetch, stages.size(), stage_bytes / (1024.0 * 1024.0));
     }
 
     return true;

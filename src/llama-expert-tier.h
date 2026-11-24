@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 // Default max tokens per batch for which the tiered path is used.
 //
@@ -68,12 +69,37 @@ ggml_tensor * llama_expert_tier_build(ggml_context * ctx,
 // true if llama_expert_tier_build would engage for `w` at this batch size
 bool llama_expert_tier_serves(ggml_tensor * w, int64_t n_tokens);
 
-// one part of the tiered matmul: the hot GPU slots (hot = true) or the cold CPU experts. The rows of the
-// other part's experts are 0. w_s scales this part only. A caller can run its whole expert FFN on each part
-// and add the two results once, if the rows stay 0 through it (no expert biases, act(0) = 0).
+// parts of the tiered matmul
+enum llama_expert_tier_part {
+    LLAMA_EXPERT_TIER_COLD  = 0, // CPU, the cold experts (minus the fetched ones when a fetch plan exists)
+    LLAMA_EXPERT_TIER_HOT   = 1, // GPU hot store slots
+    LLAMA_EXPERT_TIER_FETCH = 2, // GPU staging slots, the cold experts the fetch plan uploaded for this visit
+};
+
+// one part of the tiered matmul. The rows of the other parts' experts are 0. w_s scales this part only.
+// A caller can run its whole expert FFN on each part and add the results once, if the rows stay 0 through it
+// (no expert biases, act(0) = 0).
 ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
                                            ggml_tensor * w,
                                            ggml_tensor * cur,
                                            ggml_tensor * ids,
                                            ggml_tensor * w_s,
-                                           bool hot);
+                                           llama_expert_tier_part part);
+
+// Fetch lane (LLAMA_EXPERT_FETCH=N, N staging slots per expert tensor shape, 0 = off): for a batch of
+// several tokens, a CPU op reads the picks, counts the rows of each cold expert and uploads the ones that
+// cost the CPU more than the PCIe link (LLAMA_EXPERT_FETCH_PCIE_GBS, _CPU_GBS, _ROW_US_MB) into the staging
+// slots, on the compute stream, while the CPU computes the rest. The GPU computes the fetched experts after.
+int  llama_expert_tier_fetch_slots(void);
+void llama_expert_tier_register_stage(ggml_tensor * src, ggml_tensor * stage, ggml_backend_t backend);
+
+// the plan of one MoE visit, or nullptr when the fetch lane is off or does not apply. ws = the visit's
+// expert weights (nullptr entries are skipped). The cold and fetch parts built after it use the plan.
+ggml_tensor * llama_expert_tier_build_plan(ggml_context * ctx,
+                                           ggml_tensor * const * ws,
+                                           int n_ws,
+                                           ggml_tensor * ids,
+                                           int64_t n_tokens);
+
+// fetch lane totals for the log
+void llama_expert_tier_fetch_log(void);

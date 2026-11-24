@@ -6,15 +6,33 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace {
     struct tier_entry {
         ggml_tensor * dst_hot;    // [ne0, ne1, hot_s]
         ggml_tensor * hot_lut;    // f32 [n_experts]
         ggml_tensor * cold_mask;  // f32 [n_experts] (read as int zero-check by cold op)
+        ggml_tensor * stage = nullptr; // [ne0, ne1, fetch slots] or nullptr
     };
+
+    // the expert weights of one FFN, for the fetch plan op (stable address: the op keeps a pointer)
+    struct fetch_ffn {
+        std::vector<ggml_tensor *> ws;
+    };
+    std::deque<fetch_ffn> g_fetch_ffns;
+    std::unordered_map<ggml_tensor *, fetch_ffn *> g_fetch_by_w;
+    ggml_backend_t g_fetch_backend = nullptr;
+
+    struct fetch_stats {
+        std::atomic<int64_t> visits{0}, planned{0}, experts{0}, cold{0};
+        std::atomic<int64_t> bytes{0}, us{0};
+    } g_fetch_st;
 
     std::mutex g_mtx;
     std::unordered_map<ggml_tensor *, tier_entry> g_table;
@@ -31,6 +49,10 @@ namespace {
         ggml_tensor * hot_lut  = nullptr;
         ggml_tensor * flat_ids = nullptr;
         ggml_tensor * ids_hot  = nullptr;
+        // fetch plan of the current visit
+        ggml_tensor * plan_sel  = nullptr; // the selection the plan was built for
+        ggml_tensor * ids_stage = nullptr; // i32 [n_expert_used, n_tokens], staging slot or -1
+        ggml_tensor * cold_eff  = nullptr; // i32 [n_experts], cold and not fetched
     };
 
     thread_local tier_memo g_memo;
@@ -41,12 +63,25 @@ void llama_expert_tier_register(ggml_tensor * src,
                                 ggml_tensor * hot_lut,
                                 ggml_tensor * cold_mask) {
     std::lock_guard<std::mutex> lk(g_mtx);
-    g_table[src] = {dst_hot, hot_lut, cold_mask};
+    g_table[src] = {dst_hot, hot_lut, cold_mask, nullptr};
+}
+
+void llama_expert_tier_register_stage(ggml_tensor * src, ggml_tensor * stage, ggml_backend_t backend) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_table.find(src);
+    if (it != g_table.end()) {
+        it->second.stage = stage;
+    }
+    g_fetch_backend = backend;
 }
 
 void llama_expert_tier_clear() {
+    llama_expert_tier_fetch_log();
     std::lock_guard<std::mutex> lk(g_mtx);
     g_table.clear();
+    g_fetch_by_w.clear();
+    g_fetch_ffns.clear();
+    g_fetch_backend = nullptr;
     g_memo = {};
 }
 
@@ -181,12 +216,210 @@ static void tier_memo_update(ggml_context * ctx, const tier_entry & ent, ggml_te
     }
 }
 
+int llama_expert_tier_fetch_slots(void) {
+    static const int n = [] {
+        const char * e = getenv("LLAMA_EXPERT_FETCH");
+        return e ? std::max(0, atoi(e)) : 0;
+    }();
+    return n;
+}
+
+static double fetch_env(const char * name, double def) {
+    const char * e = getenv(name);
+    return e ? atof(e) : def;
+}
+
+// One visit: count the rows of each cold expert, move the experts that cost the CPU more than the link to the
+// fetch lane (most rows first) while the link stays below the CPU's remaining time, write the staging ids and
+// the reduced cold mask, and queue the uploads on the compute stream.
+static void tier_plan_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+
+    static const double pcie_bps = fetch_env("LLAMA_EXPERT_FETCH_PCIE_GBS", 9.5) * 1e9;
+    static const double cpu_bps  = fetch_env("LLAMA_EXPERT_FETCH_CPU_GBS", 30.0) * 1e9;
+    static const double row_s_b  = fetch_env("LLAMA_EXPERT_FETCH_ROW_US_MB", 7.8) * 1e-6 / 1e6; // CPU s per row per weight byte
+
+    const fetch_ffn   * ffn  = (const fetch_ffn *) userdata;
+    const ggml_tensor * ids  = dst->src[0];
+    const ggml_tensor * mask = dst->src[1];
+
+    const int n_eu  = (int) ids->ne[0];
+    const int n_tok = (int) ids->ne[1];
+    const int n_exp = (int) mask->ne[0];
+
+    int32_t * st = (int32_t *) dst->data;
+    int32_t * ce = st + (size_t) n_eu * n_tok;
+    const int32_t * cm = (const int32_t *) mask->data;
+
+    std::vector<ggml_tensor *> stages(ffn->ws.size(), nullptr);
+    size_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        for (size_t i = 0; i < ffn->ws.size(); ++i) {
+            auto it = g_table.find(tier_key(ffn->ws[i]));
+            stages[i] = it != g_table.end() ? it->second.stage : nullptr;
+            bytes += ffn->ws[i]->nb[2];
+        }
+    }
+    int n_slots = INT32_MAX;
+    for (ggml_tensor * s : stages) {
+        n_slots = s ? std::min(n_slots, (int) s->ne[2]) : 0;
+    }
+    if (g_fetch_backend == nullptr) {
+        n_slots = 0;
+    }
+
+    std::vector<int32_t> cnt(n_exp, 0);
+    for (int t = 0; t < n_tok; ++t) {
+        for (int j = 0; j < n_eu; ++j) {
+            const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + j*ids->nb[0]);
+            if (e >= 0 && e < n_exp && cm[e] != 0) {
+                cnt[e]++;
+            }
+        }
+    }
+
+    std::vector<int32_t> order;
+    double t_cpu = 0.0;
+    for (int e = 0; e < n_exp; ++e) {
+        if (cnt[e] > 0) {
+            order.push_back(e);
+            t_cpu += bytes/cpu_bps + cnt[e]*bytes*row_s_b;
+        }
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return cnt[a] > cnt[b]; });
+
+    std::vector<int32_t> slot(n_exp, -1);
+    double t_pcie = 0.0;
+    int k = 0;
+    for (int32_t e : order) {
+        if (k >= n_slots) {
+            break;
+        }
+        const double c = bytes/cpu_bps + cnt[e]*bytes*row_s_b;
+        const double p = bytes/pcie_bps;
+        if (t_pcie + p > t_cpu - c) {
+            break;
+        }
+        t_pcie += p;
+        t_cpu  -= c;
+        slot[e] = k++;
+    }
+
+    for (int t = 0; t < n_tok; ++t) {
+        for (int j = 0; j < n_eu; ++j) {
+            const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + j*ids->nb[0]);
+            st[t*n_eu + j] = e >= 0 && e < n_exp ? slot[e] : -1;
+        }
+    }
+    for (int e = 0; e < n_exp; ++e) {
+        ce[e] = cm[e] != 0 && slot[e] < 0 ? 1 : 0;
+    }
+
+    for (int e = 0; e < n_exp; ++e) {
+        if (slot[e] < 0) {
+            continue;
+        }
+        for (size_t i = 0; i < ffn->ws.size(); ++i) {
+            const ggml_tensor * w = ffn->ws[i];
+            ggml_backend_tensor_set_async(g_fetch_backend, stages[i], (const char *) w->data + (size_t) e*w->nb[2],
+                    (size_t) slot[e]*stages[i]->nb[2], w->nb[2]);
+        }
+    }
+
+    g_fetch_st.visits++;
+    g_fetch_st.cold    += (int64_t) order.size();
+    g_fetch_st.planned += k > 0 ? 1 : 0;
+    g_fetch_st.experts += k;
+    g_fetch_st.bytes   += (int64_t) k * bytes;
+    g_fetch_st.us      += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void llama_expert_tier_fetch_log(void) {
+    const int64_t v = g_fetch_st.visits.load();
+    if (v == 0) {
+        return;
+    }
+    LLAMA_LOG("expert fetch: %lld visits, %lld with uploads, %lld of %lld cold experts fetched (%.1f%%), %.1f MiB, plan op %.1f ms (%.1f us per visit)\n",
+            (long long) v, (long long) g_fetch_st.planned.load(), (long long) g_fetch_st.experts.load(), (long long) g_fetch_st.cold.load(),
+            100.0 * g_fetch_st.experts.load() / std::max<int64_t>(1, g_fetch_st.cold.load()),
+            g_fetch_st.bytes.load() / 1048576.0, g_fetch_st.us.load() / 1e3, (double) g_fetch_st.us.load() / v);
+}
+
+ggml_tensor * llama_expert_tier_build_plan(ggml_context * ctx,
+                                           ggml_tensor * const * ws,
+                                           int n_ws,
+                                           ggml_tensor * ids,
+                                           int64_t n_tokens) {
+    static const int64_t min_tokens = (int64_t) fetch_env("LLAMA_EXPERT_FETCH_MIN_TOKENS", 2);
+
+    g_memo.plan_sel  = nullptr;
+    g_memo.ids_stage = nullptr;
+    g_memo.cold_eff  = nullptr;
+
+    if (llama_expert_tier_fetch_slots() <= 0 || n_tokens < min_tokens || n_ws <= 0) {
+        return nullptr;
+    }
+
+    std::vector<ggml_tensor *> wv;
+    tier_entry ent0 = {};
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        for (int i = 0; i < n_ws; ++i) {
+            if (ws[i] == nullptr) {
+                continue;
+            }
+            auto it = g_table.find(tier_key(ws[i]));
+            if (it == g_table.end() || it->second.stage == nullptr) {
+                return nullptr;
+            }
+            if (wv.empty()) {
+                ent0 = it->second;
+            }
+            wv.push_back(ws[i]);
+        }
+        if (wv.empty() || g_fetch_backend == nullptr) {
+            return nullptr;
+        }
+    }
+
+    fetch_ffn * ffn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        auto it = g_fetch_by_w.find(tier_key(wv[0]));
+        if (it == g_fetch_by_w.end()) {
+            g_fetch_ffns.push_back({wv});
+            ffn = &g_fetch_ffns.back();
+            g_fetch_by_w[tier_key(wv[0])] = ffn;
+        } else {
+            ffn = it->second;
+        }
+    }
+
+    const int64_t n_eu  = ids->ne[0];
+    const int64_t n_exp = wv[0]->ne[2];
+
+    ggml_tensor * args[2] = { ids, ent0.cold_mask };
+    ggml_tensor * plan = ggml_custom_4d(ctx, GGML_TYPE_I32, n_eu*n_tokens + n_exp, 1, 1, 1, args, 2, tier_plan_op, 1, ffn);
+    ggml_set_name(plan, "ffn_moe_fetch_plan");
+
+    g_memo.plan_sel  = ids;
+    g_memo.ids_stage = ggml_view_2d(ctx, plan, n_eu, n_tokens, n_eu*sizeof(int32_t), 0);
+    g_memo.cold_eff  = ggml_view_1d(ctx, plan, n_exp, n_eu*n_tokens*sizeof(int32_t));
+
+    return plan;
+}
+
 ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
                                            ggml_tensor * w,
                                            ggml_tensor * cur,
                                            ggml_tensor * ids,
                                            ggml_tensor * w_s,
-                                           bool hot) {
+                                           llama_expert_tier_part part) {
     tier_entry ent;
     if (!tier_lookup(w, cur->ne[2], ent)) {
         return nullptr;
@@ -196,7 +429,7 @@ ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
     const int n_expert_used = (int) ids->ne[0];
     const int n_tokens      = (int) cur->ne[2];
 
-    if (hot) {
+    if (part == LLAMA_EXPERT_TIER_HOT) {
         tier_memo_update(ctx, ent, ids, n_experts);
 
         ggml_tensor * res = ggml_mul_mat_id(ctx, ent.dst_hot, cur, g_memo.ids_hot);
@@ -206,7 +439,19 @@ ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
         return res;
     }
 
-    ggml_tensor * res = ggml_mul_mat_id_cold(ctx, w, cur, ids, ent.cold_mask);
+    const bool planned = g_memo.plan_sel == ids && g_memo.ids_stage != nullptr;
+
+    if (part == LLAMA_EXPERT_TIER_FETCH) {
+        GGML_ASSERT(planned && ent.stage != nullptr);
+        ggml_tensor * res = ggml_mul_mat_id(ctx, ent.stage, cur, g_memo.ids_stage);
+        if (w_s) {
+            ggml_tensor * s = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, w_s, 1, n_experts, 1), 1, n_experts, n_tokens, 1);
+            res = ggml_mul(ctx, res, ggml_get_rows(ctx, s, ids));
+        }
+        return res;
+    }
+
+    ggml_tensor * res = ggml_mul_mat_id_cold(ctx, w, cur, ids, planned ? g_memo.cold_eff : ent.cold_mask);
     if (w_s) {
         // gathered from the real ids, so this part needs no other input from the hot side
         ggml_tensor * s = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, w_s, 1, n_experts, 1), 1, n_experts, n_tokens, 1);

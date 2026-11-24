@@ -2628,14 +2628,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         tier_ffn = tier_ffn && (w == nullptr || llama_expert_tier_serves(w, n_tokens));
     }
 
-    // part: -1 all experts, 1 the hot part, 0 the cold part
+    // part: -1 all experts, 1 the hot part, 0 the cold part, 2 the fetched part
     auto build_experts = [&](ggml_tensor * cur, int part) -> ggml_tensor * {
         auto mm_id = [&](ggml_tensor * w, ggml_tensor * x, ggml_tensor * w_s) {
             return part < 0 ? build_lora_mm_id(w, x, selected_experts, w_s, slots) :
-                llama_expert_tier_build_part(ctx0, w, build_hadamard_input(w, x), selected_experts, w_s, part == 1);
+                llama_expert_tier_build_part(ctx0, w, build_hadamard_input(w, x), selected_experts, w_s, (llama_expert_tier_part) part);
         };
         auto cb = [&](ggml_tensor * t, const char * name, int il) {
-            this->cb(t, part < 0 ? name : (std::string(name) + (part ? "_hot" : "_cold")).c_str(), il);
+            this->cb(t, part < 0 ? name : (std::string(name) + (part == 2 ? "_fetch" : part ? "_hot" : "_cold")).c_str(), il);
         };
 
         ggml_tensor * up = nullptr;
@@ -2808,10 +2808,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * experts = nullptr;
     if (tier_ffn) {
         ggml_tensor * hot  = build_experts(cur, 1);
+
+        ggml_tensor * const fetch_ws[4] = { gate_up_exps, up_exps, gate_exps, down_exps };
+        ggml_tensor * plan = llama_expert_tier_build_plan(ctx0, fetch_ws, 4, selected_experts, n_tokens);
+        if (plan) {
+            cb(plan, "ffn_moe_fetch_plan", il);
+        }
+
         ggml_tensor * cold = build_experts(cur, 0);
 
         // each draw is non-zero in only one part, so the sum is exact
         experts = ggml_add(ctx0, hot, cold);
+        if (plan) {
+            experts = ggml_add(ctx0, experts, build_experts(cur, 2));
+        }
         cb(experts, "ffn_moe_down", il);
 
         if (down_exps_s) {
