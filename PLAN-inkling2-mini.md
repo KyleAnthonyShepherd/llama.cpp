@@ -422,3 +422,16 @@ Section 12.4's predictors (previous token / previous pass) covered ~40%. The CPU
 **18.4 Tier bug at >= 128-token batches (pre-existing on this branch, master not affected).** With `--expert-tier-max-tokens 512` and no fetch, tier batches of 128+ tokens give wrong, run-to-run different PPL (Inkling 4-14 at 128, 489 at 256; Qwen chunk 2 5.5 / 8.4), 127 and below are deterministic and right. Qwen: correct at 128 with `--no-op-offload` or `LLAMA_EXPERT_TIER_PER_MATMUL=1` (merged path + op offload at its 128 threshold). Inkling: still wrong at 128 with `--no-op-offload` and with per-matmul (one run of two). Ruled out: CPU threads (`-t 1`), CPU fusion, the NVFP4 x2 kernel, CUDA fusion, CUDA graphs, sched overlap, swap mode, `-epf`, ubatch switching, hot store size. The server widened the tier to the op-offload threshold (128), so an exact 128-token chunk hit it: it now widens to threshold - 1 (`server-context.cpp`). Root cause open; fix before raising the tier limit for the fetch lane.
 
 Next: root-cause 18.4, then let the fetch lane take 128-500-token chunks (the 3.8 s full upload); build the L3 prefetch (18.1); measure the lane on DSpark verify and hydra; promote `LLAMA_EXPERT_FETCH` to a flag if Kyle wants it (needs `-lm none` in his command).
+
+## 19. The three follow-up agents, merged (2026-11-25)
+
+Reports: `PLAN-l3-prefetch.md` section 6, `PLAN-host-overhead.md` sections 6-7, `PLAN-fetch-lane.md` section 6; review and next steps in `PLAN-open-threads.md` (phase 0 report in its section 7).
+
+- **L3 prefetch: dropped.** Tiger Lake-H's L3 does not keep streamed reads (prefetched matvec only 1.1-1.3x); end to end -9 to -23%. Code kept as `toolbag/bench/l3pf/l3pf-side-thread.patch`. An L2 prefetch from SMT siblings is open (open threads, thread 3).
+- **Host overhead part A: merged.** Async split copies + one event per split (the scheduler had no events without pipeline parallelism), device `.scale`, host cold masks, graph uids for overlap parts, one heat read. Syncs 706 -> ~57 per Inkling token, KLD byte-identical; Inkling decode +3%, Qwen flat. Part B (done flag, pre-queue) lost 2-11% and was not merged.
+- **Fetch lane: merged.**
+  - Section 18.4's "tier bug" was a missing `sync_pending = true` after the output copies; fixed here, and on branch `fix-output-sync` for master (not reproduced on master).
+  - The upload worker makes mmap as good as `-lm none`, so pinning is not needed.
+  - The lane starts at 16-token batches and serves up to 512 (`LLAMA_EXPERT_FETCH_TIER`).
+  - Qwen: `LLAMA_EXPERT_FETCH=48` gives 1.5-1.8x on 125-512-token prompts for -3% decode.
+  - Inkling stays off for chat: 592 MiB of staging costs ~13% decode. That staging tax is open-threads thread 1.
