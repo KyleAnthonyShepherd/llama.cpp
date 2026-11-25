@@ -46,6 +46,7 @@ struct llama_expert_hotstore {
         ggml_tensor* src; // model tensor holding all n_experts slices
         ggml_tensor* dst; // hot tensor holding hot_s slots, or its group's bank in shared mode
         int          bank = 0; // index into its group's banks (shared mode)
+        ggml_tensor* scale = nullptr; // per-expert f32 scale of src, if the model has one
     };
     std::vector<entry> entries;
 
@@ -99,6 +100,10 @@ struct llama_expert_hotstore {
     // keeps the GPU buffer (and its no_alloc context) alive
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
+
+    // host buffer of the cold masks: only the CPU part reads them, so no copy per MoE visit
+    ggml_context_ptr        ctx_host;
+    ggml_backend_buffer_ptr buf_host;
 
     // optional backend of the store's device: copy_top_s() queues its uploads on it and waits once,
     // instead of waiting for each slice

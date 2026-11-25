@@ -2825,8 +2825,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_down", il);
 
         if (down_exps_s) {
-            ggml_tensor * s = ggml_reshape_3d(ctx0, down_exps_s, 1, down_exps_s->ne[0], 1);
-            s = ggml_repeat_4d(ctx0, s, 1, down_exps_s->ne[0], n_tokens, 1);
+            // the sum is on the GPU: read the device copy of the scale
+            ggml_tensor * ds = llama_expert_tier_scale_dev(down_exps_s);
+            ggml_tensor * s = ggml_reshape_3d(ctx0, ds, 1, ds->ne[0], 1);
+            s = ggml_repeat_4d(ctx0, s, 1, ds->ne[0], n_tokens, 1);
             experts = ggml_mul(ctx0, experts, ggml_get_rows(ctx0, s, selected_experts));
             cb(experts, "ffn_moe_down_scaled", il);
         }
