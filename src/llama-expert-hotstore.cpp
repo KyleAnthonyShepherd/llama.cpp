@@ -190,7 +190,7 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
         return std::array<int64_t, 4> { (int64_t) src->type, src->ne[0], src->ne[1], role };
     };
     std::map<std::array<int64_t, 4>, ggml_tensor *> stages;
-    size_t stage_bytes = 0;
+    stage_bytes = 0;
     if (n_fetch > 0) {
         for (const auto & e : entries) {
             const auto key = stage_key(e.src);
@@ -241,10 +241,12 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
         }
         slot_map.assign((size_t) n_layers * n_experts, -1);
     } else {
-        if (stage_bytes > 0) {
+        // once, at load: a later resize() asks for a slot count that slots_that_fit() already sized without the staging
+        if (stage_bytes > 0 && !stage_given) {
             const size_t per = bytes_per_slot_total();
             const int give = per > 0 ? (int) ((stage_bytes + per - 1) / per) : 0;
             hot_s = std::max(std::min(n_experts, n_expert_used), hot_s - give);
+            stage_given = true;
         }
         for (auto & e : entries) {
             e.dst = ggml_new_tensor_3d(ctx.get(), e.src->type, e.src->ne[0], e.src->ne[1], hot_s);
@@ -537,6 +539,11 @@ int llama_expert_hotstore::slots_that_fit(size_t bytes) const {
     const size_t per_slot = bytes_per_slot_total();
     if (per_slot == 0) {
         return 0;
+    }
+
+    // the fetch staging lives in the same buffer; the pooled store takes it out of its own budget in allocate()
+    if (!shared) {
+        bytes = bytes > stage_bytes ? bytes - stage_bytes : 0;
     }
 
     const int n = (int) (bytes / per_slot);

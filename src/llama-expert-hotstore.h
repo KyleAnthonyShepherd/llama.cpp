@@ -104,6 +104,10 @@ struct llama_expert_hotstore {
     // instead of waiting for each slice
     ggml_backend_t upload_backend = nullptr;
 
+    // VRAM of the fetch lane staging slots in the store's buffer, and whether the first allocate() took it from hot_s
+    size_t stage_bytes = 0;
+    bool   stage_given = false;
+
     // VRAM one slot costs across every layer
     size_t bytes_per_slot_total() const;
 
