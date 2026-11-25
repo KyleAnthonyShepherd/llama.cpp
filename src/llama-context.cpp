@@ -3122,6 +3122,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_outputs*n_embd*sizeof(float));
     }
 
+    // the output copies above were queued after process_ubatch() may have synchronized
+    sync_pending = true;
+
     // TODO: hacky solution
     if (model.arch == LLM_ARCH_T5 && t_embd) {
         //cross.t_embd = t_embd;
@@ -3617,6 +3620,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
         }
+
+        // the output copies above were queued after process_ubatch() may have synchronized
+        sync_pending = true;
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
