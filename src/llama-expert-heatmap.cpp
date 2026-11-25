@@ -48,9 +48,39 @@ void llama_expert_read_sel(const std::vector<std::pair<int, ggml_tensor *>> & mo
     out.n_tokens      = 0;
     out.layers.clear();
 
+    // one batched read of every layer's span (one copy and one sync on a GPU), not one read per layer
+    // PROBE (temporary): LLAMA_EXPERT_SEL_PER_LAYER=1 reads each layer on its own, as before
+    static const bool per_layer = getenv("LLAMA_EXPERT_SEL_PER_LAYER") != nullptr;
+    std::vector<const ggml_tensor *> ts;
+    std::vector<size_t> offs, sizes, data_offs;
+    size_t total = 0;
+    for (const auto & [il, t] : moe_sel) {
+        if (!per_layer && t && t->data && t->type == GGML_TYPE_I32 && t->nb[0] == sizeof(int32_t)) {
+            ts.push_back(t);
+            offs.push_back(0);
+            sizes.push_back(ggml_nbytes(t));
+            data_offs.push_back(total);
+            total += ggml_nbytes(t);
+        }
+    }
+    std::vector<uint8_t> span(total);
+    ggml_backend_tensor_get_n(ts.data(), span.data(), offs.data(), sizes.data(), data_offs.data(), ts.size());
+
+    size_t k = 0;
     for (const auto & [il, tensor] : moe_sel) {
         std::vector<int32_t> ids;
-        const int64_t n = llama_expert_read_sel_ids(tensor, ids);
+        int64_t n = 0;
+        if (k < ts.size() && ts[k] == tensor) {
+            const int64_t n_expert_used = tensor->ne[0];
+            n = tensor->ne[1];
+            ids.resize(n_expert_used * n);
+            for (int64_t i = 0; i < n; ++i) {
+                memcpy(ids.data() + i*n_expert_used, span.data() + data_offs[k] + i*tensor->nb[1], n_expert_used*sizeof(int32_t));
+            }
+            k++;
+        } else {
+            n = llama_expert_read_sel_ids(tensor, ids);
+        }
         if (n == 0) {
             continue;
         }

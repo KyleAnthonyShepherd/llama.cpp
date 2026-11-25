@@ -44,7 +44,9 @@ llama_expert_hotstore::llama_expert_hotstore(
     }
     pending_map.assign((size_t) n_layers * n_experts, 0);
 
-    for (const auto & [name, tensor] : llama_internal_get_tensor_map(model)) {
+    const auto & tensor_map = llama_internal_get_tensor_map(model);
+    std::map<std::string, ggml_tensor *> by_name(tensor_map.begin(), tensor_map.end());
+    for (const auto & [name, tensor] : tensor_map) {
         std::smatch m;
         if (std::regex_search(name, m, g_re_exps_weight)) {
             const int il = std::stoi(m[1].str());
@@ -52,6 +54,13 @@ llama_expert_hotstore::llama_expert_hotstore(
                 // a slot holds nbytes/n_experts of this tensor
                 bytes_per_slot[il] += ggml_nbytes(tensor) / (size_t) tensor->ne[2];
                 entries.push_back({il, tensor, nullptr});
+
+                // per-expert scale of this weight, e.g. blk.3.ffn_down_exps.scale
+                auto it = by_name.find(name.substr(0, name.size() - strlen("weight")) + "scale");
+                if (it != by_name.end() && it->second->type == GGML_TYPE_F32 && it->second->ne[0] == tensor->ne[2] &&
+                        ggml_nelements(it->second) == tensor->ne[2]) {
+                    entries.back().scale = it->second;
+                }
             }
         }
     }
@@ -171,7 +180,7 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     // a no_alloc context just for the hot tensor metadata
     // (also holds the per-layer LUT/mask tensors created below)
     ggml_init_params params = {
-        /*.mem_size   =*/ ggml_tensor_overhead() * (2 * entries.size() + 4 * n_layers),
+        /*.mem_size   =*/ ggml_tensor_overhead() * (3 * entries.size() + 4 * n_layers),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -252,10 +261,33 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     }
 
     // per-layer LUTs and masks for in-graph routing (oldtricks Trick 4).
+    // PROBE (temporary): LLAMA_EXPERT_MASK_GPU=1 keeps the masks in VRAM (old layout) for A/B
+    static const bool mask_gpu = getenv("LLAMA_EXPERT_MASK_GPU") != nullptr;
+    if (!mask_gpu) {
+        ggml_init_params params_host = {
+            /*.mem_size   =*/ ggml_tensor_overhead() * n_layers,
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_host = ggml_context_ptr(ggml_init(params_host));
+    }
     luts.assign(n_layers, layer_lut{});
     for (int il = 0; il < n_layers; il++) {
         luts[il].hot_lut   = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_experts);
-        luts[il].cold_mask = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_experts);
+        luts[il].cold_mask = ggml_new_tensor_1d(mask_gpu ? ctx.get() : ctx_host.get(), GGML_TYPE_F32, n_experts);
+    }
+
+    // device copies of the per-expert scales: the GPU parts read them every visit, and from host memory
+    // each read is an upload. The CPU part keeps reading the host tensor.
+    // PROBE (temporary): LLAMA_EXPERT_SCALE_HOST=1 turns this off for A/B
+    static const bool scale_host = getenv("LLAMA_EXPERT_SCALE_HOST") != nullptr;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> scales;
+    for (const auto & e : entries) {
+        if (!scale_host && e.scale && e.scale->buffer && ggml_backend_buffer_is_host(e.scale->buffer)) {
+            ggml_tensor * t = ggml_dup_tensor(ctx.get(), e.scale);
+            ggml_format_name(t, "%s.dev", e.scale->name);
+            scales.emplace_back(e.scale, t);
+        }
     }
 
     // check whether the buffer would fit before committing any VRAM
@@ -263,6 +295,7 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     if (need == 0) {
         LLAMA_LOG_ERROR("%s: hot store: zero-sized buffer, disabled\n", __func__);
         ctx.reset();
+        ctx_host.reset();
         return false;
     }
 
@@ -289,6 +322,20 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     // copy_top_s/resync_top_s only write slots at or above n_expert_used, so the pad stays zero
     // for the lifetime of the store.
     ggml_backend_buffer_clear(buf.get(), 0);
+
+    if (ctx_host) {
+        buf_host = ggml_backend_buffer_ptr(ggml_backend_alloc_ctx_tensors_from_buft(ctx_host.get(), ggml_backend_cpu_buffer_type()));
+        if (!buf_host) {
+            throw std::runtime_error(format("%s: unable to allocate the cold masks", __func__));
+        }
+        ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_clear(buf_host.get(), 0);
+    }
+
+    for (const auto & [host, dev] : scales) {
+        ggml_backend_tensor_set(dev, host->data, 0, ggml_nbytes(host));
+        llama_expert_tier_register_scale(host, dev);
+    }
 
     // register each expert weight tensor with the tier hook so build_lora_mm_id
     // can find its GPU hot tensor and per-layer LUTs.
@@ -566,6 +613,8 @@ size_t llama_expert_hotstore::resize(int new_hot_s, const llama_expert_heatmap &
     llama_expert_tier_clear();
     buf.reset();
     ctx.reset();
+    buf_host.reset();
+    ctx_host.reset();
 
     for (auto & e : entries) {
         e.dst = nullptr;
@@ -600,6 +649,8 @@ size_t llama_expert_hotstore::resize(int new_hot_s, const llama_expert_heatmap &
 
         if (!ok) {
             ctx.reset();
+            buf_host.reset();
+            ctx_host.reset();
 
             // One slot at a time. Jumping straight to slots_that_fit() of what the device
             // reports free right now takes that one number as the truth, and anything else on
@@ -959,12 +1010,21 @@ void llama_expert_hotstore::update_luts() {
         }
 
         const size_t bytes_f32 = n_experts * sizeof(float);
+        const bool   mask_host = ggml_backend_buffer_is_host(luts[il].cold_mask->buffer);
         if (backend) {
             ggml_backend_tensor_set_async(backend, luts[il].hot_lut,   hot_lut_h,   0, bytes_f32);
-            ggml_backend_tensor_set_async(backend, luts[il].cold_mask, cold_mask_h, 0, bytes_f32);
+            if (!mask_host) {
+                ggml_backend_tensor_set_async(backend, luts[il].cold_mask, cold_mask_h, 0, bytes_f32);
+            }
         } else {
-            ggml_backend_tensor_set(luts[il].hot_lut,   hot_lut_h,   0, bytes_f32);
-            ggml_backend_tensor_set(luts[il].cold_mask, cold_mask_h, 0, bytes_f32);
+            ggml_backend_tensor_set(luts[il].hot_lut, hot_lut_h, 0, bytes_f32);
+            if (!mask_host) {
+                ggml_backend_tensor_set(luts[il].cold_mask, cold_mask_h, 0, bytes_f32);
+            }
+        }
+        if (mask_host) {
+            // the CPU splits of the last graph are done, and the next graph reads it with the LUT above
+            memcpy(luts[il].cold_mask->data, cold_mask_h, bytes_f32);
         }
     }
     if (backend) {

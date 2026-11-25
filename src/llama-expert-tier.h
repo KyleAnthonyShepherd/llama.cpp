@@ -42,6 +42,11 @@ void llama_expert_tier_register(ggml_tensor * src,
                                 ggml_tensor * hot_lut,
                                 ggml_tensor * cold_mask);
 
+// device copy of a per-expert scale, for the parts that run on the GPU
+void          llama_expert_tier_register_scale(ggml_tensor * host, ggml_tensor * dev);
+// the device copy of w_s, or w_s itself if it has none
+ggml_tensor * llama_expert_tier_scale_dev(ggml_tensor * w_s);
+
 // drop the entire table (called by hotstore destructor)
 void llama_expert_tier_clear();
 

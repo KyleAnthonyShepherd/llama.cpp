@@ -37,6 +37,9 @@ namespace {
     std::mutex g_mtx;
     std::unordered_map<ggml_tensor *, tier_entry> g_table;
 
+    // host per-expert scale -> its device copy in the hot store
+    std::unordered_map<ggml_tensor *, ggml_tensor *> g_scale_dev;
+
     std::atomic<int32_t> g_max_tokens{(int32_t) LLAMA_EXPERT_TIER_MAX_TOKENS_DEFAULT};
 
     // One layer's gate/up/down are three calls that pass the same router selection, so the
@@ -66,6 +69,11 @@ void llama_expert_tier_register(ggml_tensor * src,
     g_table[src] = {dst_hot, hot_lut, cold_mask, nullptr};
 }
 
+void llama_expert_tier_register_scale(ggml_tensor * host, ggml_tensor * dev) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    g_scale_dev[host] = dev;
+}
+
 void llama_expert_tier_register_stage(ggml_tensor * src, ggml_tensor * stage, ggml_backend_t backend) {
     std::lock_guard<std::mutex> lk(g_mtx);
     auto it = g_table.find(src);
@@ -79,6 +87,7 @@ void llama_expert_tier_clear() {
     llama_expert_tier_fetch_log();
     std::lock_guard<std::mutex> lk(g_mtx);
     g_table.clear();
+    g_scale_dev.clear();
     g_fetch_by_w.clear();
     g_fetch_ffns.clear();
     g_fetch_backend = nullptr;
@@ -92,6 +101,15 @@ void llama_expert_tier_reset_graph() {
 // a later visit of a shared layer weight (looped layers) holds a whole-tensor view of it
 static ggml_tensor * tier_key(ggml_tensor * w) {
     return w->view_src && w->view_offs == 0 && w->type == w->view_src->type && ggml_are_same_shape(w, w->view_src) ? w->view_src : w;
+}
+
+ggml_tensor * llama_expert_tier_scale_dev(ggml_tensor * w_s) {
+    if (w_s == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto it = g_scale_dev.find(tier_key(w_s));
+    return it != g_scale_dev.end() ? it->second : w_s;
 }
 
 bool llama_expert_tier_has(ggml_tensor * w) {
@@ -428,6 +446,10 @@ ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
     const int n_experts     = (int) w->ne[2];
     const int n_expert_used = (int) ids->ne[0];
     const int n_tokens      = (int) cur->ne[2];
+
+    if (part != LLAMA_EXPERT_TIER_COLD) {
+        w_s = llama_expert_tier_scale_dev(w_s);
+    }
 
     if (part == LLAMA_EXPERT_TIER_HOT) {
         tier_memo_update(ctx, ent, ids, n_experts);
