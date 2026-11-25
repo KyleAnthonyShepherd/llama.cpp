@@ -50,3 +50,70 @@ Expected: the CPU half of an Inkling token is ~17-25 ms, RAM bound at ~30 GB/s (
 ## 5. Done means
 
 Decode t/s for Inkling and Qwen with the best setting vs off (ABBA, 2+ rounds), CPU ms per token before/after, bit-identical logits, no prompt regression, and a recommendation (keep, default on, or drop with the reason).
+
+## 6. Results (2026-11-24, worktree `opt-llama-l3pf`, branch `l3-prefetch`, uncommitted)
+
+**Recommendation: drop.** On this laptop (i9-11900H, Tiger Lake-H, DDR4) the prefetched lines mostly do not stay in L3, so the cold op gains little even when the prediction is right, and the extra ops cost more than that. Inkling decode -14 to -23%, Qwen -9%. Output unchanged.
+
+### 6.1 Premise (step 2): fails the 1.3x bar
+
+`toolbag/bench/l3pf/l3pf_bench.cpp` (outputs `out_nvfp4*.txt` there): NVFP4 matvec 2304 cols, 8 compute threads, after a 256 MiB flush, median of 30-40.
+
+| weights | hot repeat | cold (DRAM) | after prefetch, best of load/t0/t2 x 1-16 threads | prefetch time |
+|---|---|---|---|---|
+| 4.3 MiB (1 expert) | 0.073-0.075 ms | 0.174-0.187 | 0.138-0.151 (1.15-1.26x) | 0.15-0.6 ms |
+| 8.5 MiB (2) | 0.169 | 0.333 | 0.244-0.278 (1.2-1.36x) | 0.29-0.68 ms |
+| 12.8 MiB (3) | 0.204-0.222 | 0.431-0.483 | 0.336-0.39 (1.1-1.3x) | 0.47-1.3 ms |
+
+- More prefetch threads do not help (x8, x16 same as x4). `nta` is worst. The "hot repeat" 2.2x comes from the 8 compute cores' own L2s, not from L3.
+- Direct check, one reader thread, 12.8 MiB: DRAM 21.0 GB/s, re-read right after reading it itself 22.6 GB/s, after another core read it 22.4 GB/s. At 4.3 MiB: 21.5 / 30.1 / 28.1. So a streamed read of more than a few MiB is mostly not kept in this non-inclusive L3 (clean L2 victims are dropped).
+- Reading 12.8 MiB takes 0.5-0.9 ms from 1-4 threads: about the whole GPU window of one Inkling visit (~0.7 ms).
+
+The bar was missed, but the integration was already built, so it was measured end to end to confirm.
+
+### 6.2 What was built (env only, off by default)
+
+- `src/llama-expert-l3pf.{h,cpp}` (new): prefetch threads (detached, condvar wake), host F32 copies of the routers, a host mirror of the hot store cold masks, the visit order learned per (model, layer) from earlier graph builds, two CPU `ggml_custom` ops (n_tasks 1). Stop op = first CPU node of a visit (stops the threads, counts hits); hint op = last CPU node (copies the last token's router input, wakes the leader thread). The leader scores the next visit's router (sigmoid + selection bias for Inkling, softmax/logits otherwise), takes the N best cold experts, and the threads read them in 64 KiB chunks until the next stop.
+- Knobs: `LLAMA_EXPERT_L3PF=N`, `_THREADS` (2), `_HINT` load|t0|t2|nta, `_MAX_TOKENS` (2), `_DRY` (1 = plan but read nothing, 2 = ops only). Stats line `l3 prefetch:` every 20000 visits.
+- Small edits in shared files: `llama-graph.cpp` (reset hook; in `build_moe_ffn` tier path: expand the hot part first, then the stop op, then the hint op after the cold part; nothing is built when the env is unset), `llama-expert-hotstore.cpp` (mirror call in `update_luts`, retain/release in ctor/dtor), `src/CMakeLists.txt`.
+
+### 6.3 Inkling decode, Kyle's flags (`run_fetch.sh` F), ABBA, gen t/s (`toolbag/bench/l3pf/out_ink_ab*.txt`)
+
+| arm | story06 | code06 |
+|---|---|---|
+| off | 20.59, 18.73 / 20.75, 18.81 / 20.58, 18.80 | 20.66, 18.47 |
+| N=3, 2 threads, load | 15.87, 16.56 | 15.83, 16.27 |
+| N=3, 1 thread | 17.05, 17.17 | |
+| N=3, hint t2 | 17.04, 16.98 | |
+| dry (plan, no reads) | 17.65, 17.52 / 17.48, 17.48 | |
+| ops only (no thread work) | 17.87, 17.90 | |
+
+Prefetch stats (N=3, 2 threads): cold 1.9-2.15 picks = 9.4-10.7 MiB per visit (replay said 2.07); wake 20 us; plan 210-237 us (the 1.2 MiB F32 router comes from DRAM); only 54-57% of the planned 13.4 MiB is read before the next visit stops it (t2: 67-72%, 1 thread: 30-33%); precision 45-49% (replay 46%); useful = 34-36% of the cold bytes (replay said 62% if all read).
+
+Where the loss comes from:
+- **The two ops alone cost ~9%** (~50 us per op). `GGML_SCHED_DEBUG=2`: the decode graph goes from 98 to 122 splits. In about half the visits the stop op becomes its own CPU split in front of the cold split (with only `ffn_moe_topk` as input); the other half keep one CPU split. Not root-caused. The fetch lane's plan op sits in the same place (after hot, before cold), so it may pay the same on 2+ token batches.
+- Planning (router read + scoring on the leader thread during the GPU phase) costs ~2% more (dry vs ops).
+- The reads add nothing back: real prefetch is equal to or below dry. That matches 6.1.
+
+Even with free ops the ceiling is small: ~35-60% coverage x ~1.2x on the covered part of the ~17-25 ms CPU time per token is ~2-3% decode.
+
+### 6.4 Qwen 35B, `run_qwen.sh` flags minus hydra, MTP n_max 1 (decode batches of 2), ABBA (`out_qwen_ab1.txt`)
+
+| arm | story06 | code06 |
+|---|---|---|
+| off | 45.81, 41.96 | 46.62, 40.84 |
+| N=6 | 42.66, 37.89 | 39.04, 39.38 |
+
+Qwen's GPU window per visit is shorter: 11-22% of the plans start too late, only 19-27% of the planned 7.7-8.9 MiB is read, coverage 11-17% of cold bytes (precision 73-79%), plan 274-321 us (2 MiB router, 256 experts).
+
+### 6.5 Exactness
+
+`llama-perplexity -c 512 --chunks 2 -b 512 -ub 2 -ehs -1 -fitt 256 --expert-sync -1` (2-token batches, so the ops run), KLD against an off base run: off again, N=3 and ops-only all give the same mean KLD 0.000000, max 0.000047, same top 100%. The prefetch does not change the output (the max is the base run's own noise).
+
+### 6.6 Not done
+
+- Prompt / DSpark / hydra checks (step 5): skipped, the feature loses on decode and builds nothing when `LLAMA_EXPERT_L3PF` is unset.
+- SMT-sibling pinning, an F16 router copy (half the plan time), making the stop op share the cold split. None of these can change 6.1: the cache does not keep the lines.
+- `GGML_SPLIT_TIMES` CPU ms per token: not taken, the end-to-end A/B and the stats were enough to decide.
+
+What could still work on this CPU: prefetch into the compute cores' own L2 (the hot repeat is 2.2x), that is from the ggml CPU threads that run the cold op, slice by slice in the same order. That needs a change in ggml-cpu (spinning OpenMP threads read their next rows), not a side thread. A desktop CPU with an inclusive or larger victim L3 (Strata's 5950X) behaves differently.
