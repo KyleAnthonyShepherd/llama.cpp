@@ -3122,6 +3122,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_outputs*n_embd*sizeof(float));
     }
 
+    // the output copies above were queued after process_ubatch() may have synchronized
+    sync_pending = true;
+
     // TODO: hacky solution
     if (model.arch == LLM_ARCH_T5 && t_embd) {
         //cross.t_embd = t_embd;
@@ -3293,7 +3296,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // hot store and refills it, which re-uploads the kept slots both ways (~0.6 s). Not for a non-causal batch (it
     // must fit one ubatch) or one where every token is an output (a verify batch runs best in one pass)
     const bool     split_ok   = cparams.causal_attn && n_outputs_all < n_tokens_all && expert_hotstore && expert_hotstore->hot_s > 0;
-    const uint32_t n_grow_min = std::max<uint32_t>(cparams.n_ubatch_gen, split_ok ? (uint32_t) llama_expert_tier_max_tokens() : 0);
+    const uint32_t n_grow_min = std::max<uint32_t>(cparams.n_ubatch_gen, split_ok ? (uint32_t) llama_expert_tier_split_max() : 0);
     if (cparams.n_ubatch_gen > 0) {
         if (n_tokens_all > n_grow_min && cparams.n_ubatch != cparams.n_ubatch_max) {
             grow_ubatch();
@@ -3617,6 +3620,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
         }
+
+        // the output copies above were queued after process_ubatch() may have synchronized
+        sync_pending = true;
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;

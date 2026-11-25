@@ -122,6 +122,15 @@ LLAMA_API int32_t llama_expert_tier_max_tokens(void);
 // (MMVQ, which has no id compaction). Call it once the hot store exists. Returns the limit now
 LLAMA_API int32_t llama_expert_tier_widen(int32_t n_tokens);
 
+// With the expert fetch lane on (LLAMA_EXPERT_FETCH): the largest batch the tier should serve, as the lane beats the
+// full expert upload up to there (LLAMA_EXPERT_FETCH_TIER, default 512). 0 when the lane is off.
+LLAMA_API int32_t llama_expert_tier_fetch_lane(void);
+
+// Largest batch that stays on the small generation ubatch (-ubg) and runs as several tier ubatches; a larger one
+// grows the ubatch first. Default (0): the tier limit. The fetch lane serves a grown ubatch up to its own limit.
+LLAMA_API void    llama_expert_tier_set_split_max(int32_t n_tokens);
+LLAMA_API int32_t llama_expert_tier_split_max(void);
+
 // Decode batches this context sent past that limit.
 LLAMA_API int64_t llama_expert_tier_n_bypassed(const struct llama_context * ctx);
 

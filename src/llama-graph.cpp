@@ -2820,6 +2820,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // each draw is non-zero in only one part, so the sum is exact
         experts = ggml_add(ctx0, hot, cold);
         if (plan) {
+            llama_expert_tier_build_fetch_wait(ctx0, cold);
             experts = ggml_add(ctx0, experts, build_experts(cur, 2));
         }
         cb(experts, "ffn_moe_down", il);
