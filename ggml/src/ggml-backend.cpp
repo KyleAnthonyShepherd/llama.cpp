@@ -2767,7 +2767,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * sp = &splits[t];
         const int b = sp->backend_id;
         ggml_backend_t backend = sched->backends[b];
-        if (b != splits[t - 2].backend_id || !sched->dl_ready[b] || !sched->dl_queue[b] || !sched->dl_release[b] ||
+        if (t < 1 || !sched->dl_ready[b] || !sched->dl_queue[b] || !sched->dl_release[b] ||
                 sched->backends[splits[t - 1].backend_id]->iface.synchronize != NULL ||
                 std::find(pf_splits.begin(), pf_splits.end(), t) != pf_splits.end()) {
             return;
@@ -2776,7 +2776,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (h <= 0) {
             return;
         }
-        // every input must be host data that is final once split t-1 is done: the launcher copies it
+        // every input must be host data that is final once split t-1 is done (user inputs are final before the graph
+        // starts): the launcher copies it
         dl_dst.clear();
         dl_src.clear();
         dl_size.clear();
@@ -2784,8 +2785,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             struct ggml_tensor * in  = sp->inputs[j];
             struct ggml_tensor * cpy = tensor_copy(in, b, sched->cur_copy);
             ggml_backend_t in_backend = ggml_backend_sched_get_tensor_backend(sched, in);
-            const bool user_input = (in->flags & GGML_TENSOR_FLAG_INPUT) || (in->view_src && (in->view_src->flags & GGML_TENSOR_FLAG_INPUT));
-            if (user_input || ggml_backend_sched_is_host_weight(in) || in->buffer == NULL || !ggml_backend_buffer_is_host(in->buffer) ||
+            if (ggml_backend_sched_is_host_weight(in) || in->buffer == NULL || !ggml_backend_buffer_is_host(in->buffer) ||
                     in_backend == NULL || in_backend->iface.synchronize != NULL || !ggml_backend_sched_in_default_buft(backend, cpy) ||
                     ggml_nbytes(in) == 0) {
                 return;
@@ -2865,7 +2865,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         if (inputs_ahead != split_id && !dl_this) {
             sched_count_timer tm("copy inputs (+wait)");
-            copy_inputs(split, cst, true);
+            // a split on the host thread: its downloads first, then the head of the next split can be queued behind them
+            const bool dl_next = dl_on && split_backend->iface.synchronize == NULL;
+            copy_inputs(split, cst, !dl_next);
+            if (dl_next) {
+                try_devlaunch(split_id + 1);
+                ggml_backend_sched_copy_wait(sched, cst);
+            }
         }
 
         // the host thread is about to write host memory that an upload in flight may still read
