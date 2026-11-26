@@ -209,3 +209,21 @@ The PROBE code is gone; the full probe version is kept as `toolbag/tests/host_ov
 - **Trim**: always on. The scheduler finds a split's overlap head once per graph split (`ov_cache`); the CUDA backend skips `ggml_cuda_graph_check_compability` for a graph id it saw before (only compatible graphs store their id), and skips the MUL_MAT consumer map when it only replays a CUDA graph.
 - **Device launcher**: opt-in, `GGML_SCHED_DEVLAUNCH=1` (section 7), with the `devlaunch queued` site of the existing `GGML_SCHED_COUNT` probe.
 - Dropped: `GGML_CUDA_SCHEDULE`, `GGML_CUDA_EVENT_WAIT`, `GGML_SCHED_WAIT_WATCH`, `GGML_HO2_AB_FILE`, the env switches of trim / getn, all COUNT additions (timers, GPU timestamps, reasons, per-split labels, `tensor_get_n` and CUDA `graph_compute` times).
+
+## 9. Remaining overhead, items 1-7 (2026-11-26, Kyle: "step down from 1 to 7")
+
+Starting point (section 7, Inkling, launcher + getn + trim): ~100 us per visit of launch / copy / wake left on the critical path. Probe: GPU timestamps of a device-launched visit (`GGML_DL_PROBE`, removed again), Inkling, per visit: flag seen -> input copies done **8.9 us**, copies done -> head done 348 us (device launch + head work), head done -> downloads done **83-106 us**.
+
+1. **Graph rebuilds: no fix needed.** A temporary probe in `llm_graph_result::can_reuse` (`LLAMA_GRAPH_RESULT_DEBUG=1`, `toolbag/tests/host_overhead2/reuse_why.sh`, removed again) shows the decode graph is rebuilt only when the padded KV length grows (every 256 tokens: 4 times in 1000 Inkling tokens) and at the prompt -> decode switch of a request. The "2% of graphs" of section 7.2 came from the A/B itself (many short requests). Amortized cost ~1% of decode; a coarser KV padding would trade it for attention over more masked cells: not done. Finding for the MTP code (not thread 2's files): the 136-node MTP draft graph of Qwen is rebuilt and re-allocated about twice per verify step (1077 `sched_graph_realloc` lines in 1000 tokens, against 8 for the main graph).
+2. **More heads device-launched: done.** The launcher now also copies user inputs (they are final before the graph starts), and it is also queued during a host split whose inputs were not copied ahead: its downloads first, then the launcher, then the wait (the downloads stay ahead of the launcher in the stream). Inkling: 44.9 -> 46.95 of 48 heads per token (the head after the CPU embedding split and the one that reads `inp_pos`); only the graph's first GPU split is left.
+3. **Copy node in the launcher: not worth it.** It costs 8.9 us per visit.
+4. **Downloads by kernel: done, +3%.** A read into a pinned `CUDA_Host` buffer of at most 256 KiB is now done by a copy kernel that writes the host memory through its device address, on the same stream, instead of `cudaMemcpyAsync`: the stream no longer switches from the compute engine to the copy engine and back. The backend records the device address of every CUDA host buffer it allocates (`ggml_cuda_host_dev_ptr`), so the check costs no CUDA call. GPU time head done -> downloads done 92-106 -> **11 us** per visit. In-process A/B (launcher on in both arms, `d2h_ab.log`):
+
+| | old (t/s) | download kernel (t/s) | mean | rounds won |
+|---|---|---|---|---|
+| Inkling | 21.21 19.10 19.04 18.73 18.38 19.78 | 21.59 20.13 20.35 19.01 19.66 19.31 | 19.37 -> 20.01 (**+3.3%**) | 3 of 3 |
+| Qwen 35B | 36.40 35.71 36.12 35.56 35.95 35.97 | 37.18 37.38 37.07 37.20 37.65 36.15 | 35.95 -> 37.11 (**+3.2%**) | 3 of 3, same text in all 12 |
+
+5. **Pinning the cold-op threads: no-go again.** Thread 3's `GGML_COLD_PIN=1` (thread k -> logical CPU 2k, `SetThreadAffinityMask` from the cold op), applied for this test only, with the launcher and the download kernel on in both arms: Inkling 19.98 -> 19.13 t/s (-4.2%, 5 pairs), prompt 26-41 -> 21-30 t/s. Taking the head launches off thread 0 did not change thread 3's result; stopped before mode 3.
+6. **Smaller CPU share** (hot store size, hot set choice, speculative decoding): thread 1's files and configuration, not built here. The CPU split is ~60% of an Inkling token; MTP for Qwen and DSpark for Inkling are the levers that cut visits per token.
+7. **One graph per token: not built** (section 4: WDDM stalls on large graphs that hold spin kernels).
