@@ -93,6 +93,9 @@ struct llama_context {
     int32_t free_expert_hotstore_bytes(size_t n_bytes);
     bool drop_expert_hotstore_slots(int n);
 
+    // the hot store was rebuilt: a reused graph would still read its old tensors
+    void expert_hotstore_resized();
+
     size_t compute_growth_bytes();
 
     // GPU bytes the compute buffers would hold at n_ubatch_new, measured without allocating. scratch, if set,

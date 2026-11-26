@@ -1809,8 +1809,18 @@ bool llama_context::shrink_expert_hotstore(size_t n_bytes) {
             __func__, n_bytes / (1024 * 1024), free_mem / (1024 * 1024), drop);
 
     expert_hotstore->resize(expert_hotstore->hot_s - drop, *expert_heatmap, expert_hotstore_buft);
+    expert_hotstore_resized();
 
     return true;
+}
+
+void llama_context::expert_hotstore_resized() {
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    gf_res_prev_active = nullptr;
 }
 
 // give up n slots without asking how much that frees - for a caller that knows it is short but
@@ -1823,6 +1833,7 @@ bool llama_context::drop_expert_hotstore_slots(int n) {
     const int before = expert_hotstore->hot_s;
 
     expert_hotstore->resize(std::max(0, before - n), *expert_heatmap, expert_hotstore_buft);
+    expert_hotstore_resized();
 
     return expert_hotstore->hot_s < before;
 }
@@ -2185,6 +2196,7 @@ int32_t llama_context::refit_expert_hotstore(bool reserve) {
         const int hot_s_before = expert_hotstore->hot_s;
 
         expert_hotstore->resize(fits, *expert_heatmap, expert_hotstore_buft);
+        expert_hotstore_resized();
 
         // the store's tensors were freed and rebuilt, so any reserved graph still pointing
         // at the old ones has to go. set_n_ctx() passes false: it reserves right after
