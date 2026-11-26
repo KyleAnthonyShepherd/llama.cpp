@@ -132,6 +132,21 @@ if (CUDAToolkit_FOUND)
                              ${GGML_SOURCES_CUDA}
                             )
 
+    # device-side graph launch (devlaunch.cuh): device cudaGraphLaunch needs relocatable device code and cudadevrt,
+    # so it is a small library of its own with its own device link, the rest of ggml-cuda is unchanged
+    add_library(ggml-cuda-devlaunch STATIC devlaunch/devlaunch.cu)
+    set_target_properties(ggml-cuda-devlaunch PROPERTIES
+        CUDA_SEPARABLE_COMPILATION ON
+        CUDA_RESOLVE_DEVICE_SYMBOLS ON
+        POSITION_INDEPENDENT_CODE ON)
+    if (TARGET CUDA::cudadevrt)
+        target_link_libraries(ggml-cuda-devlaunch PRIVATE CUDA::cudadevrt)
+    else()
+        find_library(GGML_CUDA_CUDADEVRT NAMES cudadevrt HINTS ${CUDAToolkit_LIBRARY_DIR} REQUIRED)
+        target_link_libraries(ggml-cuda-devlaunch PRIVATE ${GGML_CUDA_CUDADEVRT})
+    endif()
+    target_link_libraries(ggml-cuda PRIVATE ggml-cuda-devlaunch)
+
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
     endif()
