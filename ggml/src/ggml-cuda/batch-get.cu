@@ -3,6 +3,8 @@
 #include "ggml-cpp.h"
 
 #include <climits>
+#include <cstring>
+#include <mutex>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_get_descriptor {
@@ -193,6 +195,87 @@ bool ggml_cuda_get_tensor_n(int device,
     }
     // Wait for GPU writes before releasing the CPU mapping and descriptor buffers.
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return true;
+#endif
+}
+
+bool ggml_cuda_get_tensor_n_small(int device,
+        const ggml_tensor * const * tensors, void * const * data, const size_t * offsets,
+        const size_t * sizes, size_t n_tensors) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(device);
+    GGML_UNUSED(tensors);
+    GGML_UNUSED(data);
+    GGML_UNUSED(offsets);
+    GGML_UNUSED(sizes);
+    GGML_UNUSED(n_tensors);
+    return false;
+#else
+    constexpr size_t max_bytes = 64 * 1024;
+    constexpr size_t max_reads = 1024;
+
+    size_t n_reads = 0;
+    size_t total   = 0;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        n_reads++;
+        total += GGML_PAD(sizes[i], 16);
+        if (n_reads > max_reads || total > max_bytes) {
+            return false;
+        }
+    }
+    if (n_reads < 2) {
+        return false;
+    }
+
+    // staging and descriptors live in mapped pinned memory, kept for the life of the process
+    struct staging {
+        std::mutex mutex;
+        unsigned char * host = nullptr;
+        unsigned char * dev  = nullptr;
+        bool failed = false;
+    };
+    static staging st[GGML_CUDA_MAX_DEVICES];
+    staging & s = st[device];
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const size_t desc_bytes = max_reads * sizeof(ggml_cuda_batch_get_descriptor);
+    if (s.host == nullptr && !s.failed) {
+        if (cudaHostAlloc((void **) &s.host, max_bytes + desc_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void **) &s.dev, s.host, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            s.host   = nullptr;
+            s.failed = true;
+        }
+    }
+    if (s.host == nullptr) {
+        return false;
+    }
+
+    auto * desc = (ggml_cuda_batch_get_descriptor *) (s.host + max_bytes);
+    size_t k   = 0;
+    size_t off = 0;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        desc[k++] = { (const unsigned char *) tensors[i]->data + offsets[i], s.dev + off, sizes[i] };
+        off += GGML_PAD(sizes[i], 16);
+    }
+    const dim3 blocks((unsigned int) n_reads, 1);
+    ggml_cuda_batch_get_kernel<<<blocks, 32, 0, cudaStreamPerThread>>>((const ggml_cuda_batch_get_descriptor *) (s.dev + max_bytes), n_reads);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+
+    off = 0;
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        memcpy(data[i], s.host + off, sizes[i]);
+        off += GGML_PAD(sizes[i], 16);
+    }
     return true;
 #endif
 }
