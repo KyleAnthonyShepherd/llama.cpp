@@ -1205,6 +1205,7 @@ struct ggml_backend_sched_split {
     // ids of the two parts the overlap launches (ggml_backend_sched_overlap_head), valid for that head
     int      ov_head;
     uint64_t ov_uid[2];
+    int      ov_cache; // overlap head found for this split, -2: not known yet
 };
 
 struct ggml_backend_sched {
@@ -2068,6 +2069,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
         sched->splits[i].ov_head   = -1;
+        sched->splits[i].ov_cache  = -2;
     }
 }
 
@@ -2712,6 +2714,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
     };
 
+    // the overlap head of a split depends only on the split graphs, it is found once after the graph is split
+    auto overlap_head = [&](int s) {
+        if (sched->callback_eval) {
+            return ggml_backend_sched_overlap_head(sched, s);
+        }
+        if (splits[s].ov_cache == -2) {
+            splits[s].ov_cache = ggml_backend_sched_overlap_head(sched, s);
+        }
+        return splits[s].ov_cache;
+    };
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
@@ -2778,7 +2791,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_sched_flush_uploads(sched, -1);
         }
 
-        const int head = pf ? -1 : ggml_backend_sched_overlap_head(sched, split_id);
+        const int head = pf ? -1 : overlap_head(split_id);
         if (head >= 0) {
             // a backend can reuse its work on a graph it saw before only if the graph has an id
             // PROBE (temporary): GGML_SCHED_VIEW_NO_UID=1 launches the parts without ids, as before

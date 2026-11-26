@@ -5562,7 +5562,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     std::vector<std::unique_ptr<ggml_cuda_pool_alloc<char>>> gb10_pool_allocations;
 
     std::map<const ggml_tensor *, std::array<int, GGML_TYPE_COUNT>> gb10_shared_q8_consumer_counts;
-    for (int j = 0; j < cgraph->n_nodes; ++j) {
+    // the counts are used only when the nodes are evaluated, not when the CUDA graph is only launched
+    const bool launch_only = use_cuda_graph && !cuda_graph_update_required;
+    for (int j = 0; j < (launch_only ? 0 : cgraph->n_nodes); ++j) {
         const ggml_tensor * candidate = cgraph->nodes[j];
         if (candidate->op == GGML_OP_MUL_MAT && candidate->src[0] && candidate->src[1]) {
             ++gb10_shared_q8_consumer_counts[candidate->src[1]][candidate->src[0]->type];
@@ -5945,7 +5947,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
-        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
+        // a graph id seen before was found compatible then (update_required() stores the id only for compatible graphs)
+        const bool seen = cgraph->uid != 0 && cgraph->uid == graph->uid;
+        const bool graph_compatible = seen || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
