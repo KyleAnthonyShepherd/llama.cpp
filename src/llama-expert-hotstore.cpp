@@ -15,6 +15,7 @@
 #include <regex>
 #include <string>
 #include <thread>
+#include <tuple>
 
 // matches the weight tensor of an expert tensor, e.g.:
 //   blk.0.ffn_gate_exps.weight
@@ -190,28 +191,6 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
         return false;
     }
 
-    // fetch lane staging: one tensor of n_fetch slots per expert tensor shape, paid for from the slot budget
-    const int n_fetch = llama_expert_tier_fetch_slots();
-    // keyed by role too: gate and up of one FFN have the same shape but need their own slots
-    auto stage_key = [](const ggml_tensor * src) {
-        const char * n = ggml_get_name(src);
-        const int64_t role = strstr(n, "gate_up") ? 0 : strstr(n, "down") ? 1 : strstr(n, "gate") ? 2 : 3;
-        return std::array<int64_t, 4> { (int64_t) src->type, src->ne[0], src->ne[1], role };
-    };
-    std::map<std::array<int64_t, 4>, ggml_tensor *> stages;
-    stage_bytes = 0;
-    if (n_fetch > 0) {
-        for (const auto & e : entries) {
-            const auto key = stage_key(e.src);
-            if (stages.find(key) == stages.end()) {
-                ggml_tensor * t = ggml_new_tensor_3d(ctx.get(), e.src->type, e.src->ne[0], e.src->ne[1], n_fetch);
-                ggml_format_name(t, "expert_fetch_stage_%d", (int) stages.size());
-                stages[key] = t;
-                stage_bytes += ggml_nbytes(t);
-            }
-        }
-    }
-
     // one hot tensor per model expert tensor, hot_s resident slots and nothing reserved -
     // a cold draw's contribution is masked away at the tier output (see the header)
     if (shared) {
@@ -225,8 +204,11 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
                 v_total += il < (int) layer_visits.size() ? std::max(layer_visits[il], 1) : 1;
             }
         }
-        budget = budget > stage_bytes ? budget - stage_bytes : 0;
+        group_of_layer.assign(n_layers, -1);
         for (auto & g : groups) {
+            for (int il : g.layers) {
+                group_of_layer[il] = (int) (&g - groups.data());
+            }
             double v = 0.0;
             for (int il : g.layers) {
                 v += il < (int) layer_visits.size() ? std::max(layer_visits[il], 1) : 1;
@@ -250,13 +232,6 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
         }
         slot_map.assign((size_t) n_layers * n_experts, -1);
     } else {
-        // once, at load: a later resize() asks for a slot count that slots_that_fit() already sized without the staging
-        if (stage_bytes > 0 && !stage_given) {
-            const size_t per = bytes_per_slot_total();
-            const int give = per > 0 ? (int) ((stage_bytes + per - 1) / per) : 0;
-            hot_s = std::max(std::min(n_experts, n_expert_used), hot_s - give);
-            stage_given = true;
-        }
         for (auto & e : entries) {
             e.dst = ggml_new_tensor_3d(ctx.get(), e.src->type, e.src->ne[0], e.src->ne[1], hot_s);
         }
@@ -343,24 +318,257 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
     // can find its GPU hot tensor and per-layer LUTs.
     for (const auto & e : entries) {
         const auto & L = luts[e.layer_idx];
-        llama_expert_tier_register(e.src, e.dst, L.hot_lut, L.cold_mask);
-        if (n_fetch > 0) {
-            llama_expert_tier_register_stage(e.src, stages.at(stage_key(e.src)), upload_backend);
-        }
+        llama_expert_tier_register(e.src, e.dst, L.hot_lut, L.cold_mask, e.layer_idx);
     }
-    if (n_fetch > 0) {
-        LLAMA_LOG("%s: expert fetch lane: %d staging slots per expert shape, %zu shapes, %.1f MiB\n",
-                __func__, n_fetch, stages.size(), stage_bytes / (1024.0 * 1024.0));
+
+    lut_h.assign((size_t) n_layers * n_experts, -1.0f);
+    lut_dirty.assign(n_layers, 0);
+    // a new buffer was planted from the heat, so there is nothing to put back
+    admit_active = false;
+
+    // the fetch lane admits into the slots; it needs the host cold masks and a stream on the store's device
+    if (upload_backend && ctx_host && llama_expert_tier_fetch_on()) {
+        // upload rate of single expert slices from where the weights live, as the lane's cost model starts from it
+        if (probe_bps <= 0.0) {
+            const entry * e0 = entries_by_layer[entries.front().layer_idx].front();
+            const int     n  = std::min<int>(16, (int) e0->dst->ne[2]);
+            const size_t  sz = ggml_nbytes(e0->src) / (size_t) e0->src->ne[2];
+            // the first pass pays the copy path's setup, so the best of three
+            for (int pass = 0; pass < 3; pass++) {
+                const int64_t t0 = ggml_time_us();
+                for (int i = 0; i < n && e0->src->data; i++) {
+                    ggml_backend_tensor_set_async(upload_backend, e0->dst, (const char *) e0->src->data + (size_t) i * sz, (size_t) i * sz, sz);
+                }
+                ggml_backend_synchronize(upload_backend);
+                const int64_t dt = std::max<int64_t>(1, ggml_time_us() - t0);
+                probe_bps = std::max(probe_bps, (double) n * sz / (dt * 1e-6));
+            }
+            LLAMA_LOG_INFO("%s: expert fetch lane: probe upload %.1f MiB at %.2f GB/s\n", __func__, n * sz / 1048576.0, probe_bps / 1e9);
+        }
+        ggml_backend_dev_t up_dev = ggml_backend_get_device(upload_backend);
+        const ggml_tensor * w0 = entries.front().src;
+        const bool pinned = w0->buffer && ggml_backend_dev_host_buffer_type(up_dev) == ggml_backend_buffer_get_type(w0->buffer);
+        llama_expert_tier_register_fetch(this, upload_backend, probe_bps, pinned);
     }
 
     return true;
 }
 
+int llama_expert_hotstore::admit(int il, const int32_t * cnt, const int32_t * want, int n_want, int32_t * slot) {
+    for (int i = 0; i < n_want; i++) {
+        slot[i] = -1;
+    }
+    if (!buf || hot_s <= 0 || il < 0 || il >= n_layers || !luts[il].cold_mask || !ggml_backend_buffer_is_host(luts[il].cold_mask->buffer)) {
+        return 0;
+    }
+    if (shared && (il >= (int) group_of_layer.size() || group_of_layer[il] < 0)) {
+        return 0;
+    }
+
+    if (!admit_active) {
+        if (shared) {
+            snap_a.resize(groups.size());
+            snap_b.resize(groups.size());
+            for (size_t gi = 0; gi < groups.size(); gi++) {
+                snap_a[gi] = groups[gi].owner_layer;
+                snap_b[gi] = groups[gi].owner_expert;
+            }
+        } else {
+            snap_a = slot_to_expert;
+        }
+        admit_active = true;
+    }
+
+    float * cm  = (float *) luts[il].cold_mask->data;
+    const uint8_t * pend = pending_map.data() + (size_t) il * n_experts;
+
+    // Victims, in this order: empty slots and the layer's residents this visit does not pick; the slots of the pool
+    // group's other layers, least heat first; this visit's busy residents, fewest rows first (the hot part already
+    // read them). admit_restore() puts the owners back when decode starts, so this order only has to suit the prompt.
+    // A slot whose owner, or next owner, is still being copied in by a resync stays.
+    struct victim {
+        int     p;
+        int     ol;    // owner layer, -1 = empty
+        int     owner; // owner expert
+        int32_t rows;  // rows of the owner in this visit, -1 for an empty slot or another layer's
+        float   h;
+    };
+    std::vector<victim> own, other;
+    auto add = [&](int p, int ol, int owner) {
+        if (owner >= 0 && pending_map[(size_t) ol * n_experts + owner]) {
+            return;
+        }
+        const float h = owner < 0 || !heat ? 0.0f : heat->get_score(ol, owner);
+        if (owner < 0 || ol == il) {
+            own.push_back({p, ol, owner, owner < 0 ? -1 : cnt[owner], h});
+        } else {
+            other.push_back({p, ol, owner, -1, h});
+        }
+    };
+    pool_group * g = shared ? &groups[group_of_layer[il]] : nullptr;
+    if (g) {
+        for (int p = 0; p < g->n_slots; p++) {
+            add(p, g->owner_layer[p], g->owner_expert[p]);
+        }
+    } else {
+        for (int p = 0; p < hot_s; p++) {
+            add(p, il, slot_to_expert[il][p]);
+        }
+    }
+    std::sort(own.begin(), own.end(), [](const victim & a, const victim & b) {
+        return a.rows != b.rows ? a.rows < b.rows : a.h < b.h;
+    });
+    std::sort(other.begin(), other.end(), [](const victim & a, const victim & b) { return a.h < b.h; });
+    std::vector<victim> vic;
+    for (const auto & v : own) {
+        if (v.rows <= 0) {
+            vic.push_back(v);
+        }
+    }
+    vic.insert(vic.end(), other.begin(), other.end());
+    for (const auto & v : own) {
+        if (v.rows > 0) {
+            vic.push_back(v);
+        }
+    }
+
+    int n = 0;
+    size_t iv = 0;
+    for (int i = 0; i < n_want && iv < vic.size(); i++) {
+        const int e = want[i];
+        if (e < 0 || e >= n_experts || pend[e] || cm[e] == 0.0f) {
+            continue;
+        }
+        const victim & v = vic[iv++];
+        if (v.owner >= 0) {
+            lut_h[(size_t) v.ol * n_experts + v.owner] = -1.0f;
+            ((float *) luts[v.ol].cold_mask->data)[v.owner] = 1.0f;
+            lut_dirty[v.ol] = 1;
+        }
+        lut_h[(size_t) il * n_experts + e] = (float) v.p;
+        cm[e] = 0.0f;
+        if (g) {
+            if (v.owner >= 0) {
+                slot_map[(size_t) v.ol * n_experts + v.owner] = -1;
+            }
+            g->owner_layer[v.p]  = il;
+            g->owner_expert[v.p] = e;
+            g->dwell_count[v.p]  = dwell; // the next resync may evict it again
+            slot_map[(size_t) il * n_experts + e] = v.p;
+        } else {
+            slot_to_expert[il][v.p] = e;
+            dwell_count[il][v.p]    = dwell;
+        }
+        slot[i] = v.p;
+        n++;
+    }
+    if (n > 0) {
+        lut_dirty[il] = 1;
+        admit_n += n;
+    }
+    return n;
+}
+
+void llama_expert_hotstore::admit_restore() {
+    if (!admit_active) {
+        return;
+    }
+    admit_active = false;
+    if (!buf || hot_s <= 0 || !is_filled) {
+        return;
+    }
+    // the ranking of the copies in flight is part of what is put back
+    poll_swaps(true, false);
+
+    const size_t b0 = swap_bytes;
+    // (heat, layer, expert, slot): queued hottest first, so the experts decode uses most are back first
+    std::vector<std::tuple<float, int, int, int>> back;
+    if (shared) {
+        if (snap_a.size() != groups.size()) {
+            return;
+        }
+        for (size_t gi = 0; gi < groups.size(); gi++) {
+            auto & g = groups[gi];
+            if (snap_a[gi].size() != (size_t) g.n_slots) {
+                continue;
+            }
+            // first drop every changed slot's current owner, then plant the old one: an expert may have moved
+            std::vector<int> changed;
+            for (int p = 0; p < g.n_slots; p++) {
+                if (g.owner_layer[p] != snap_a[gi][p] || g.owner_expert[p] != snap_b[gi][p]) {
+                    changed.push_back(p);
+                    if (g.owner_layer[p] >= 0) {
+                        slot_map[(size_t) g.owner_layer[p] * n_experts + g.owner_expert[p]] = -1;
+                    }
+                }
+            }
+            for (int p : changed) {
+                g.owner_layer[p]  = snap_a[gi][p];
+                g.owner_expert[p] = snap_b[gi][p];
+                if (g.owner_layer[p] >= 0) {
+                    slot_map[(size_t) g.owner_layer[p] * n_experts + g.owner_expert[p]] = p;
+                    back.emplace_back(heat ? heat->get_score(g.owner_layer[p], g.owner_expert[p]) : 0.0f, g.owner_layer[p], g.owner_expert[p], p);
+                }
+            }
+        }
+    } else {
+        if (snap_a.size() != (size_t) n_layers) {
+            return;
+        }
+        for (int il = 0; il < n_layers; il++) {
+            auto & ste = slot_to_expert[il];
+            if (snap_a[il].size() != ste.size()) {
+                continue;
+            }
+            for (int p = 0; p < hot_s; p++) {
+                if (ste[p] != snap_a[il][p]) {
+                    ste[p] = snap_a[il][p];
+                    if (ste[p] >= 0) {
+                        back.emplace_back(heat ? heat->get_score(il, ste[p]) : 0.0f, il, ste[p], p);
+                    }
+                }
+            }
+        }
+    }
+    std::stable_sort(back.begin(), back.end(), [](const auto & a, const auto & b) { return std::get<0>(a) > std::get<0>(b); });
+    for (const auto & [h, il, ex, p] : back) {
+        swap_bytes += queue_swap(il, ex, p);
+    }
+    const int n = (int) back.size();
+    restore_n += n;
+    if (n > 0) {
+        restore_t0_us = ggml_time_us();
+        swap_finish();
+    } else {
+        update_luts();
+    }
+    if (getenv("LLAMA_EXPERT_DEBUG")) {
+        LLAMA_LOG("=== Expert hot store: decode starts, %d slots put back as before the prompt, %.1f MiB ===\n", n,(swap_bytes - b0) / 1048576.0);
+    }
+}
+
+void llama_expert_hotstore::admit_flush(ggml_backend_t backend) {
+    for (int il = 0; il < n_layers && il < (int) lut_dirty.size(); il++) {
+        if (lut_dirty[il]) {
+            // a pageable source is staged by the driver at once, so lut_h may change after this returns
+            ggml_backend_tensor_set_async(backend, luts[il].hot_lut, lut_h.data() + (size_t) il * n_experts, 0, n_experts * sizeof(float));
+            lut_dirty[il] = 0;
+        }
+    }
+}
+
 llama_expert_hotstore::~llama_expert_hotstore() {
     // the backends may be gone already, so only wait for the copies
     poll_swaps(true, false);
+    if (swap_up) {
+        ggml_backend_free(swap_up);
+    }
     if (shared && is_filled) {
         log_pool("final");
+    }
+    if (admit_n > 0) {
+        LLAMA_LOG("expert hot store: %lld experts admitted by the fetch lane, %lld slots put back when decode started\n",
+                (long long) admit_n, (long long) restore_n);
     }
     if (swap_n > 0) {
         LLAMA_LOG("expert hot store: %lld swaps, %.1f MiB, %.1f ms blocking decode (%.3f ms per swap), %.1f ms of background copies\n",
@@ -394,20 +602,47 @@ void llama_expert_hotstore::swap_finish() {
     // the LUTs go up first with the new slots still cold, so the next graphs never read them
     update_luts();
 
-    // blocking copies on the worker's own CUDA stream run beside the compute stream
+    // the copies run on a stream of the worker's own beside the compute stream, queued in chunks: one blocking copy per
+    // slice from pageable memory reached only ~3 GB/s
+    if (!swap_up && upload_backend) {
+        swap_up = ggml_backend_dev_init(ggml_backend_get_device(upload_backend), nullptr);
+    }
     swap_done = false;
+    swap_progress  = 0;
+    swap_published = 0;
     swap_thread = std::thread([this, jobs = swap_pending]() {
         const int64_t t0 = ggml_time_us();
-        for (const auto & j : jobs) {
-            set_slot(j[0], j[1], j[2], nullptr);
+        const size_t chunk = 16;
+        for (size_t i = 0; i < jobs.size(); i += chunk) {
+            const size_t n = std::min(chunk, jobs.size() - i);
+            for (size_t k = i; k < i + n; k++) {
+                set_slot(jobs[k][0], jobs[k][1], jobs[k][2], swap_up);
+            }
+            if (swap_up) {
+                ggml_backend_synchronize(swap_up);
+            }
+            swap_progress += (int) n;
         }
-        swap_bg_us += ggml_time_us() - t0;
+        swap_last_us = ggml_time_us() - t0;
+        swap_bg_us += swap_last_us.load();
         swap_done = true;
     });
 }
 
 void llama_expert_hotstore::poll_swaps(bool wait, bool publish) {
-    if (!swap_thread.joinable() || (!wait && !swap_done.load())) {
+    if (!swap_thread.joinable()) {
+        return;
+    }
+    if (!wait && !swap_done.load()) {
+        // publish the slots copied so far: a long put-back turns hot piece by piece
+        const size_t k = std::min((size_t) swap_progress.load(), swap_pending.size());
+        if (publish && k > swap_published) {
+            for (size_t i = swap_published; i < k; i++) {
+                pending_map[(size_t) swap_pending[i][0] * n_experts + swap_pending[i][1]] = 0;
+            }
+            swap_published = k;
+            update_luts();
+        }
         return;
     }
     swap_thread.join();
@@ -417,6 +652,13 @@ void llama_expert_hotstore::poll_swaps(bool wait, bool publish) {
     swap_pending.clear();
     if (publish) {
         update_luts();
+    }
+    if (restore_t0_us > 0) {
+        if (getenv("LLAMA_EXPERT_DEBUG")) {
+            LLAMA_LOG("=== Expert hot store: put-back copies took %.1f ms, slots hot again %.1f ms after decode started ===\n",
+                    swap_last_us.load() / 1e3, (ggml_time_us() - restore_t0_us) / 1e3);
+        }
+        restore_t0_us = 0;
     }
 }
 
@@ -511,6 +753,9 @@ void llama_expert_hotstore::copy_top_s(const llama_expert_heatmap & heatmap) {
         if (getenv("LLAMA_EXPERT_DEBUG")) {
             log_pool("fill");
         }
+        if (plant_ms > 0.0 && planted >= (256u << 20)) {
+            llama_expert_tier_set_bulk_rate(planted / (plant_ms / 1e3));
+        }
         return;
     }
 
@@ -568,6 +813,9 @@ void llama_expert_hotstore::copy_top_s(const llama_expert_heatmap & heatmap) {
     LLAMA_LOG_INFO("%s: planted %d slots, %zu MiB host->device in %.1f ms (%.2f GiB/s)\n",
             __func__, hot_s, planted / (1024 * 1024), plant_ms,
             plant_ms > 0.0 ? (double) planted / (1024.0*1024.0*1024.0) / (plant_ms / 1e3) : 0.0);
+    if (plant_ms > 0.0 && planted >= (256u << 20)) {
+        llama_expert_tier_set_bulk_rate(planted / (plant_ms / 1e3));
+    }
 }
 
 size_t llama_expert_hotstore::bytes_per_slot_total() const {
@@ -586,11 +834,6 @@ int llama_expert_hotstore::slots_that_fit(size_t bytes) const {
     const size_t per_slot = bytes_per_slot_total();
     if (per_slot == 0) {
         return 0;
-    }
-
-    // the fetch staging lives in the same buffer; the pooled store takes it out of its own budget in allocate()
-    if (!shared) {
-        bytes = bytes > stage_bytes ? bytes - stage_bytes : 0;
     }
 
     const int n = (int) (bytes / per_slot);
@@ -1018,6 +1261,10 @@ void llama_expert_hotstore::update_luts() {
 
         const size_t bytes_f32 = n_experts * sizeof(float);
         const bool   mask_host = ggml_backend_buffer_is_host(luts[il].cold_mask->buffer);
+        if (lut_h.size() == all_h.size() / 2) {
+            memcpy(lut_h.data() + (size_t) il * n_experts, hot_lut_h, bytes_f32);
+            lut_dirty[il] = 0;
+        }
         if (backend) {
             ggml_backend_tensor_set_async(backend, luts[il].hot_lut,   hot_lut_h,   0, bytes_f32);
             if (!mask_host) {

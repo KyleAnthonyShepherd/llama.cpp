@@ -40,7 +40,8 @@ void llama_expert_tier_set_max_tokens(int32_t n);
 void llama_expert_tier_register(ggml_tensor * src,
                                 ggml_tensor * dst_hot,
                                 ggml_tensor * hot_lut,
-                                ggml_tensor * cold_mask);
+                                ggml_tensor * cold_mask,
+                                int il);
 
 // device copy of a per-expert scale, for the parts that run on the GPU
 void          llama_expert_tier_register_scale(ggml_tensor * host, ggml_tensor * dev);
@@ -78,7 +79,7 @@ bool llama_expert_tier_serves(ggml_tensor * w, int64_t n_tokens);
 enum llama_expert_tier_part {
     LLAMA_EXPERT_TIER_COLD  = 0, // CPU, the cold experts (minus the fetched ones when a fetch plan exists)
     LLAMA_EXPERT_TIER_HOT   = 1, // GPU hot store slots
-    LLAMA_EXPERT_TIER_FETCH = 2, // GPU staging slots, the cold experts the fetch plan uploaded for this visit
+    LLAMA_EXPERT_TIER_FETCH = 2, // GPU, the cold experts the fetch plan uploaded into hot slots for this visit
 };
 
 // one part of the tiered matmul. The rows of the other parts' experts are 0. w_s scales this part only.
@@ -91,13 +92,20 @@ ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
                                            ggml_tensor * w_s,
                                            llama_expert_tier_part part);
 
-// Fetch lane (LLAMA_EXPERT_FETCH=N, N staging slots per expert tensor shape, 0 = off): for a batch of at least
-// LLAMA_EXPERT_FETCH_MIN_TOKENS (16) tokens, a CPU op reads the picks, counts the rows of each cold expert and
-// uploads the ones that cost the CPU more than the PCIe link (LLAMA_EXPERT_FETCH_PCIE_GBS, _CPU_GBS, _ROW_US_MB)
-// into the staging slots, from a worker thread on its own stream, while the CPU computes the rest. The GPU
-// computes the fetched experts after.
-int  llama_expert_tier_fetch_slots(void);
-void llama_expert_tier_register_stage(ggml_tensor * src, ggml_tensor * stage, ggml_backend_t backend);
+// Fetch lane (--expert-fetch): for a batch of at least 16 tokens, a CPU op reads the picks, counts the rows of each
+// cold expert and uploads the ones that cost the CPU more than the PCIe link into hot store slots of the visit's layer,
+// from a worker thread on its own stream, while the CPU computes the rest. The GPU computes the fetched experts after,
+// and they stay resident. The cost model's rates start from a probe at load and follow the measured times.
+struct llama_expert_hotstore;
+// below this batch size the lane is off (decode, speculative verify, hydra steps)
+constexpr int64_t LLAMA_EXPERT_FETCH_MIN_TOKENS = 16;
+// -1 auto, 0 off, N = at most N uploads per visit. Call before the store allocates
+void llama_expert_tier_set_fetch(int32_t n);
+// rate of a large upload of expert slices (the hot store plant), the full upload's rate in the cost model
+void llama_expert_tier_set_bulk_rate(double bps);
+bool llama_expert_tier_fetch_on(void);
+// called by the store once its slots and LUTs exist
+void llama_expert_tier_register_fetch(llama_expert_hotstore * store, ggml_backend_t backend, double probe_bps, bool pinned);
 
 // the plan of one MoE visit, or nullptr when the fetch lane is off or does not apply. ws = the visit's
 // expert weights (nullptr entries are skipped). The cold and fetch parts built after it use the plan.
@@ -107,9 +115,9 @@ ggml_tensor * llama_expert_tier_build_plan(ggml_context * ctx,
                                            ggml_tensor * ids,
                                            int64_t n_tokens);
 
-// with the upload worker (default, LLAMA_EXPERT_FETCH_WORKER=0 turns it off): call after the cold part is built and
-// before the fetch part. Adds a CPU op behind `cold` that waits for this visit's uploads.
-void llama_expert_tier_build_fetch_wait(ggml_context * ctx, ggml_tensor * cold);
+// call after the cold part is built and before the fetch part. Adds a CPU op behind `cold` that waits for this visit's
+// uploads, and returns it (nullptr when there is no plan)
+ggml_tensor * llama_expert_tier_build_fetch_wait(ggml_context * ctx, ggml_tensor * cold);
 
 // fetch lane totals for the log
 void llama_expert_tier_fetch_log(void);

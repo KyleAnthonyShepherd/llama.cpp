@@ -109,9 +109,30 @@ struct llama_expert_hotstore {
     // instead of waiting for each slice
     ggml_backend_t upload_backend = nullptr;
 
-    // VRAM of the fetch lane staging slots in the store's buffer, and whether the first allocate() took it from hot_s
-    size_t stage_bytes = 0;
-    bool   stage_given = false;
+    // ranks the fetch lane's victim slots, set by the context
+    const llama_expert_heatmap * heat = nullptr;
+
+    // Fetch lane: the plan op of a tier batch makes the experts it uploads resident in slots of the visit's layer.
+    // want = the cold experts to upload, most rows first; cnt[e] = rows of expert e in this visit. Writes the slot or
+    // -1 per expert, returns how many got one. The host state and cold masks change at once; admit_flush() queues the
+    // device LUT rows.
+    // The visit's hot part is queued before the plan op, so it reads the old slot contents.
+    int  admit(int il, const int32_t * cnt, const int32_t * want, int n_want, int32_t * slot);
+    // queue the device LUT rows that admit() changed on `backend`, so the later visits of the graph read them
+    void admit_flush(ggml_backend_t backend);
+    int64_t admit_n = 0;
+
+    // The admissions are for the prompt only: the first admit() of a prompt keeps the slot owners, and
+    // admit_restore() puts them back when decode starts, so decode runs on the store it had before the prompt.
+    // The copies run like resync swaps (background, slots cold until they land). Call it between graphs, with the
+    // device idle.
+    bool    admit_active = false;
+    void    admit_restore();
+    int64_t restore_n = 0;
+    int64_t restore_t0_us = 0; // a put-back is in flight since then (LLAMA_EXPERT_DEBUG logs its time)
+    int     small_run     = 0; // batches in a row below the lane's size, counted by the context
+    // upload rate of single expert slices, measured once at the first allocate() with the lane on
+    double probe_bps = 0.0;
 
     // VRAM one slot costs across every layer
     size_t bytes_per_slot_total() const;
@@ -205,6 +226,10 @@ llama_expert_hotstore(const llama_model * model, int n_layers,
     size_t               swap_bytes = 0;
     int64_t              swap_us    = 0;
     std::atomic<int64_t> swap_bg_us{0};
+    std::atomic<int64_t> swap_last_us{0};
+    std::atomic<int>     swap_progress{0}; // jobs of the running swap thread done so far
+    ggml_backend_t       swap_up = nullptr; // the swap thread's own stream on the store's device
+    size_t               swap_published = 0;
 
     // Background swaps (default, LLAMA_EXPERT_SWAP=bg): a worker thread copies the slots of a resync
     // while decode goes on. Until poll_swaps() sees the copies done, those slots stay cold in the
@@ -228,6 +253,14 @@ private:
     size_t queue_swap(int il, int ex, int p);
     // end of a resync with swaps: wait for or start the copies, upload the LUTs
     void swap_finish();
+
+    // host copy of every layer's hot LUT [n_layers * n_experts], and the layers admit() changed
+    std::vector<float>   lut_h;
+    std::vector<uint8_t> lut_dirty;
+    std::vector<int>     group_of_layer; // shared mode, -1 = no group
+    // slot owners before the prompt: per-layer slot_to_expert, or per group (owner_layer, owner_expert)
+    std::vector<std::vector<int>> snap_a;
+    std::vector<std::vector<int>> snap_b;
 
     std::thread                     swap_thread;
     std::atomic<bool>               swap_done{true};

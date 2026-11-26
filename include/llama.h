@@ -480,6 +480,9 @@ extern "C" {
         // [EXPERIMENTAL] recurrent states allocated at load, fewer than n_seq_max; more come with llama_seq_reserve()
         // (0 = n_seq_max)
         uint32_t n_seq_alloc;
+
+        // [EXPERIMENTAL] expert fetch lane of the hot store: -1 auto, 0 off, N = at most N expert uploads per MoE visit
+        int32_t  expert_fetch;
     };
 
     struct llama_model_tensor_override {

@@ -3115,6 +3115,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_EXPERT_SYNC"));
     add_opt(common_arg(
+        {"--expert-fetch"}, "off|auto|N",
+        "expert fetch lane of the hot store, for batches of 16 tokens or more: while the CPU computes the cold experts, "
+        "the ones that cost it more than the PCIe link are uploaded into hot slots and computed on the GPU. "
+        "auto = up to one layer's slots per visit, lane up to the batch size where the full expert upload wins (from measured rates); "
+        "N = at most N uploads per visit (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") {
+                params.expert_fetch = 0;
+            } else if (value == "auto") {
+                params.expert_fetch = -1;
+            } else {
+                const int n = std::stoi(value);
+                if (n < 0) {
+                    throw std::invalid_argument("invalid value");
+                }
+                params.expert_fetch = n;
+            }
+        }
+    ).set_env("LLAMA_ARG_EXPERT_FETCH"));
+    add_opt(common_arg(
         {"-ehs", "--expert-hot-s"}, "N",
         "-1 = autofit slots from free VRAM, 0 = disabled, N = manual top-N slots. "
         "also raises the op-offload threshold to 128, see --op-offload-min-batch",
