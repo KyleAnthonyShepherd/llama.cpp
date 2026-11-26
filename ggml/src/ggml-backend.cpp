@@ -1282,6 +1282,15 @@ struct ggml_backend_sched {
     bool                  up_pending[GGML_SCHED_MAX_BACKENDS];
     ggml_backend_event_t  down_events[GGML_SCHED_MAX_BACKENDS];
 
+    // device-side launch of the next head graph (GGML_SCHED_DEVLAUNCH), from the backend's reg; NULL if it has none
+    typedef bool (*dl_ready_t)(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+    typedef bool (*dl_queue_t)(ggml_backend_t backend, struct ggml_cgraph * cgraph, int n, void * const * dst,
+            const void * const * src, const size_t * size, int slot);
+    typedef void (*dl_release_t)(ggml_backend_t backend, int slot);
+    dl_ready_t   dl_ready[GGML_SCHED_MAX_BACKENDS];
+    dl_queue_t   dl_queue[GGML_SCHED_MAX_BACKENDS];
+    dl_release_t dl_release[GGML_SCHED_MAX_BACKENDS];
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -2725,10 +2734,83 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         return splits[s].ov_cache;
     };
 
+    // GGML_SCHED_DEVLAUNCH=1: in a chain GPU split t-2 -> CPU split t-1 -> GPU split t, the head of t is queued with the
+    // tail of t-2 behind a wait on a host flag, with the copies of its inputs; the host sets the flag after split t-1
+    // and the GPU launches the head itself, so no host launch call sits between the CPU split and the head
+    static const bool dl_env = getenv("GGML_SCHED_DEVLAUNCH") != NULL;
+    const bool dl_on = dl_env && !probe && !sched->callback_eval && sched->n_copies == 1 && !ggml_backend_sched_sync_copy();
+    std::vector<uint8_t> dl_split(dl_on ? sched->n_splits : 0, 0); // 1: queued, 2: flag set
+    // a queued head must not wait for its flag forever, also when this function returns early
+    struct dl_guard {
+        ggml_backend_sched_t sched;
+        std::vector<uint8_t> & dl_split;
+        void release(int t) {
+            if (t < (int) dl_split.size() && dl_split[t] == 1) {
+                const int b = sched->splits[t].backend_id;
+                sched->dl_release[b](sched->backends[b], t);
+                dl_split[t] = 2;
+            }
+        }
+        ~dl_guard() {
+            for (int t = 0; t < (int) dl_split.size(); t++) {
+                release(t);
+            }
+        }
+    } dl_g { sched, dl_split };
+    std::vector<void *> dl_dst;
+    std::vector<const void *> dl_src;
+    std::vector<size_t> dl_size;
+    auto try_devlaunch = [&](int t) {
+        if (t >= (int) dl_split.size()) {
+            return;
+        }
+        struct ggml_backend_sched_split * sp = &splits[t];
+        const int b = sp->backend_id;
+        ggml_backend_t backend = sched->backends[b];
+        if (b != splits[t - 2].backend_id || !sched->dl_ready[b] || !sched->dl_queue[b] || !sched->dl_release[b] ||
+                sched->backends[splits[t - 1].backend_id]->iface.synchronize != NULL ||
+                std::find(pf_splits.begin(), pf_splits.end(), t) != pf_splits.end()) {
+            return;
+        }
+        const int h = overlap_head(t);
+        if (h <= 0) {
+            return;
+        }
+        // every input must be host data that is final once split t-1 is done: the launcher copies it
+        dl_dst.clear();
+        dl_src.clear();
+        dl_size.clear();
+        for (int j = 0; j < sp->n_inputs; j++) {
+            struct ggml_tensor * in  = sp->inputs[j];
+            struct ggml_tensor * cpy = tensor_copy(in, b, sched->cur_copy);
+            ggml_backend_t in_backend = ggml_backend_sched_get_tensor_backend(sched, in);
+            const bool user_input = (in->flags & GGML_TENSOR_FLAG_INPUT) || (in->view_src && (in->view_src->flags & GGML_TENSOR_FLAG_INPUT));
+            if (user_input || ggml_backend_sched_is_host_weight(in) || in->buffer == NULL || !ggml_backend_buffer_is_host(in->buffer) ||
+                    in_backend == NULL || in_backend->iface.synchronize != NULL || !ggml_backend_sched_in_default_buft(backend, cpy) ||
+                    ggml_nbytes(in) == 0) {
+                return;
+            }
+            dl_dst.push_back(cpy->data);
+            dl_src.push_back(in->data);
+            dl_size.push_back(ggml_nbytes(in));
+        }
+        ov_uids(sp, h);
+        struct ggml_cgraph gv = ggml_graph_view(&sp->graph, 0, h);
+        gv.uid = sp->ov_uid[0];
+        if (!sched->dl_ready[b](backend, &gv) ||
+                !sched->dl_queue[b](backend, &gv, (int) dl_dst.size(), dl_dst.data(), dl_src.data(), dl_size.data(), t)) {
+            return;
+        }
+        SCHED_COUNT("devlaunch queued");
+        dl_split[t] = 1;
+    };
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        // queued at split - 2: the GPU copies the inputs and launches the head (see try_devlaunch)
+        const bool dl_this = split_id < (int) dl_split.size() && dl_split[split_id] != 0;
         const int64_t probe_t0 = probe ? ggml_time_us() : 0;
         struct probe_guard {
             bool on; int id; int64_t t0; ggml_backend_t b; int64_t * us; int64_t * n;
@@ -2781,7 +2863,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         };
 
-        if (inputs_ahead != split_id) {
+        if (inputs_ahead != split_id && !dl_this) {
             sched_count_timer tm("copy inputs (+wait)");
             copy_inputs(split, cst, true);
         }
@@ -2792,6 +2874,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         const int head = pf ? -1 : overlap_head(split_id);
+        // a head the GPU launched itself must not run again
+        GGML_ASSERT(!dl_this || head > 0);
         if (head >= 0) {
             // a backend can reuse its work on a graph it saw before only if the graph has an id
             // PROBE (temporary): GGML_SCHED_VIEW_NO_UID=1 launches the parts without ids, as before
@@ -2801,7 +2885,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
             // the first part, then the inputs of the next (CPU) split, then the rest of this split runs beside it
             enum ggml_status ec = GGML_STATUS_SUCCESS;
-            if (head > 0) {
+            if (head > 0 && !dl_this) {
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, 0, head);
                 gv.uid = no_uid ? 0 : split->ov_uid[0];
                 SCHED_COUNT("launch");
@@ -2820,6 +2904,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 {
                     sched_count_timer tm2("tail launch");
                     ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                }
+                if (ec == GGML_STATUS_SUCCESS && dl_on && !no_uid) {
+                    try_devlaunch(split_id + 2);
                 }
                 ggml_backend_sched_copy_wait(sched, cst_next);
             }
@@ -2873,6 +2960,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 j0 = j1;
             }
         }
+
+        // the inputs of a head queued for the next split are final now
+        dl_g.release(split_id + 1);
 
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -3000,6 +3090,13 @@ ggml_backend_sched_t ggml_backend_sched_new(
                 backends[b]->iface.event_record != NULL) {
             sched->up_events[b]   = ggml_backend_event_new(backends[b]->device);
             sched->down_events[b] = ggml_backend_event_new(backends[b]->device);
+
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(backends[b]->device);
+            if (reg != NULL) {
+                sched->dl_ready[b]   = (ggml_backend_sched::dl_ready_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_devlaunch_ready");
+                sched->dl_queue[b]   = (ggml_backend_sched::dl_queue_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_devlaunch_queue");
+                sched->dl_release[b] = (ggml_backend_sched::dl_release_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_devlaunch_release");
+            }
         }
     }
 

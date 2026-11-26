@@ -1345,6 +1345,34 @@ struct ggml_cuda_graph {
         for (cudaGraphExec_t instance : instances) {
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
+        dl_reset();
+    }
+
+    // device-side launch (GGML_SCHED_DEVLAUNCH, devlaunch.cuh): the CUDA graph of the last single-chunk capture, its
+    // instance for device launch, and the launcher graph that waits for a host flag, copies the inputs and launches it
+    cudaGraph_t     dl_graph    = nullptr;
+    cudaGraphExec_t dl_exec     = nullptr;
+    cudaGraphExec_t dl_launcher = nullptr;
+    std::vector<size_t> dl_copies; // dst, src, size of each input copy of dl_launcher
+    int  dl_slot   = -1;
+    bool dl_failed = false;
+
+    void dl_reset() {
+        if (dl_launcher) {
+            CUDA_CHECK(cudaGraphExecDestroy(dl_launcher));
+        }
+        if (dl_exec) {
+            CUDA_CHECK(cudaGraphExecDestroy(dl_exec));
+        }
+        if (dl_graph) {
+            CUDA_CHECK(cudaGraphDestroy(dl_graph));
+        }
+        dl_graph    = nullptr;
+        dl_exec     = nullptr;
+        dl_launcher = nullptr;
+        dl_copies.clear();
+        dl_slot   = -1;
+        dl_failed = false;
     }
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
     std::vector<cudaGraphExec_t> instances;
@@ -1531,6 +1559,10 @@ struct ggml_backend_cuda_context {
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
 
     int curr_stream_no = 0;
+
+    // flags of the device-side launch (devlaunch.cuh) in mapped pinned memory: one per slot, 64 bytes apart, then an error word
+    unsigned int * dl_flags     = nullptr;
+    unsigned int * dl_flags_dev = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // Map from graph key (first node and its shape) to cuda_graph - allows multiple graphs per context

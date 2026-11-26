@@ -23,6 +23,9 @@
 #include "ggml-cuda/count-equal.cuh"
 #include "ggml-cuda/cpy.cuh"
 #include "ggml-cuda/depth-mix.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "ggml-cuda/devlaunch.cuh"
+#endif
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diagmask.cuh"
@@ -956,6 +959,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
+    }
+    if (dl_flags != nullptr) {
+        CUDA_CHECK(cudaFreeHost(dl_flags));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -3257,6 +3263,16 @@ static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
            t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
 }
 
+// GGML_SCHED_DEVLAUNCH=1: the scheduler lets the GPU launch the head graph of the next GPU split (devlaunch.cuh)
+static bool ggml_cuda_devlaunch_enabled(void) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool on = getenv("GGML_SCHED_DEVLAUNCH") != nullptr;
+    return on;
+#endif
+}
+
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_debug_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
@@ -3400,7 +3416,13 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
         graph->instances.emplace_back(nullptr);
         CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx], cuda_graph, nullptr, nullptr, 0));
     }
-    CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+    // the first chunk is kept for an instance that the GPU can launch itself (used only if it stays the only chunk)
+    if (idx == 0 && ggml_cuda_devlaunch_enabled()) {
+        graph->dl_reset();
+        graph->dl_graph = cuda_graph;
+    } else {
+        CUDA_CHECK(cudaGraphDestroy(cuda_graph));
+    }
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 }
@@ -7435,8 +7457,166 @@ static int ggml_backend_cuda_mmid_tier_max_batch(ggml_backend_dev_t dev, enum gg
     return std::min(n_tokens, get_mmvq_mmid_max_batch(type, cc));
 }
 
+// device-side launch of a head graph (GGML_SCHED_DEVLAUNCH, devlaunch.cuh), used by ggml_backend_sched_compute_splits
+#define GGML_CUDA_DL_SLOTS  256
+#define GGML_CUDA_DL_STRIDE 16 // unsigned ints between two flags: one cache line each
+
+static bool ggml_cuda_devlaunch_flags(ggml_backend_cuda_context * ctx) {
+    if (ctx->dl_flags == nullptr) {
+        const size_t size = (GGML_CUDA_DL_SLOTS + 1) * GGML_CUDA_DL_STRIDE * sizeof(unsigned int);
+        if (cudaHostAlloc((void **) &ctx->dl_flags, size, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ctx->dl_flags = nullptr;
+            return false;
+        }
+        memset(ctx->dl_flags, 0, size);
+        CUDA_CHECK(cudaHostGetDevicePointer((void **) &ctx->dl_flags_dev, ctx->dl_flags, 0));
+    }
+    return true;
+}
+
+static volatile unsigned int * ggml_cuda_devlaunch_err(ggml_backend_cuda_context * ctx) {
+    return ctx->dl_flags + GGML_CUDA_DL_SLOTS * GGML_CUDA_DL_STRIDE;
+}
+
+// true if the GPU can launch this graph itself: it was captured as one CUDA graph under the same id and is warm
+static bool ggml_backend_cuda_devlaunch_ready(ggml_backend_t backend, ggml_cgraph * cgraph) {
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!ggml_cuda_devlaunch_enabled() || cgraph->uid == 0 || cgraph->n_nodes == 0 || !ggml_cuda_devlaunch_flags(ctx)) {
+        return false;
+    }
+    if (*ggml_cuda_devlaunch_err(ctx) != 0) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            GGML_LOG_WARN("%s: device-side launch failed (error %u), using host launches from now on\n", __func__, *ggml_cuda_devlaunch_err(ctx));
+        }
+        return false;
+    }
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_graph * graph = ctx->cuda_graph(ggml_cuda_graph_get_key(cgraph));
+    if (!graph->is_enabled() || !graph->warmup_complete || graph->uid != cgraph->uid || graph->instances.size() != 1 ||
+            graph->dl_graph == nullptr || graph->dl_failed) {
+        return false;
+    }
+    if (graph->dl_exec == nullptr) {
+        cudaError_t err = cudaGraphInstantiateWithFlags(&graph->dl_exec, graph->dl_graph, cudaGraphInstantiateFlagDeviceLaunch);
+        if (err == cudaSuccess) {
+            err = cudaGraphUpload(graph->dl_exec, ctx->stream());
+        }
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_DEBUG("%s: no device launch for a graph of %d nodes: %s\n", __func__, cgraph->n_nodes, cudaGetErrorString(err));
+            if (graph->dl_exec) {
+                CUDA_CHECK(cudaGraphExecDestroy(graph->dl_exec));
+                graph->dl_exec = nullptr;
+            }
+            graph->dl_failed = true;
+            return false;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(cgraph);
+    return false;
+#endif
+}
+
+// queue on the stream: wait for flag `slot`, copy n inputs from pinned host memory, then the GPU launches the graph.
+// Call ready() before. The host must not wait on this stream until it calls release(slot).
+static bool ggml_backend_cuda_devlaunch_queue(ggml_backend_t backend, ggml_cgraph * cgraph, int n, void * const * dst, const void * const * src,
+        const size_t * size, int slot) {
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (slot < 0 || slot >= GGML_CUDA_DL_SLOTS) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_graph * graph = ctx->cuda_graph(ggml_cuda_graph_get_key(cgraph));
+    GGML_ASSERT(graph->dl_exec != nullptr);
+
+    std::vector<size_t> copies;
+    for (int i = 0; i < n; i++) {
+        copies.push_back((size_t) dst[i]);
+        copies.push_back((size_t) src[i]);
+        copies.push_back(size[i]);
+    }
+    if (graph->dl_launcher == nullptr || graph->dl_copies != copies || graph->dl_slot != slot) {
+        if (graph->dl_launcher) {
+            CUDA_CHECK(cudaGraphExecDestroy(graph->dl_launcher));
+            graph->dl_launcher = nullptr;
+        }
+        unsigned int * flag = ctx->dl_flags_dev + slot * GGML_CUDA_DL_STRIDE;
+        unsigned int * err  = ctx->dl_flags_dev + GGML_CUDA_DL_SLOTS * GGML_CUDA_DL_STRIDE;
+        cudaGraph_t g;
+        CUDA_CHECK(cudaGraphCreate(&g, 0));
+        cudaGraphNode_t wait;
+        cudaError_t e = ggml_cuda_devlaunch_add_wait(&wait, g, nullptr, 0, flag, err);
+        std::vector<cudaGraphNode_t> cps(n);
+        for (int i = 0; i < n && e == cudaSuccess; i++) {
+            e = cudaGraphAddMemcpyNode1D(&cps[i], g, &wait, 1, dst[i], src[i], size[i], cudaMemcpyHostToDevice);
+        }
+        cudaGraphNode_t launch;
+        if (e == cudaSuccess) {
+            e = ggml_cuda_devlaunch_add_launch(&launch, g, n > 0 ? cps.data() : &wait, n > 0 ? n : 1, graph->dl_exec, err);
+        }
+        if (e == cudaSuccess) {
+            e = cudaGraphInstantiateWithFlags(&graph->dl_launcher, g, cudaGraphInstantiateFlagDeviceLaunch);
+        }
+        if (e == cudaSuccess) {
+            e = cudaGraphUpload(graph->dl_launcher, ctx->stream());
+        }
+        CUDA_CHECK(cudaGraphDestroy(g));
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: cannot build the launcher graph: %s\n", __func__, cudaGetErrorString(e));
+            if (graph->dl_launcher) {
+                CUDA_CHECK(cudaGraphExecDestroy(graph->dl_launcher));
+                graph->dl_launcher = nullptr;
+            }
+            graph->dl_failed = true;
+            return false;
+        }
+        graph->dl_copies = copies;
+        graph->dl_slot   = slot;
+    }
+    ((volatile unsigned int *) ctx->dl_flags)[slot * GGML_CUDA_DL_STRIDE] = 0;
+    CUDA_CHECK(cudaGraphLaunch(graph->dl_launcher, ctx->stream()));
+    return true;
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(n);
+    GGML_UNUSED(dst);
+    GGML_UNUSED(src);
+    GGML_UNUSED(size);
+    GGML_UNUSED(slot);
+    return false;
+#endif
+}
+
+// the inputs of the graph queued for `slot` are final: the GPU may go on
+static void ggml_backend_cuda_devlaunch_release(ggml_backend_t backend, int slot) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (ctx->dl_flags != nullptr && slot >= 0 && slot < GGML_CUDA_DL_SLOTS) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        ((volatile unsigned int *) ctx->dl_flags)[slot * GGML_CUDA_DL_STRIDE] = 1;
+    }
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_devlaunch_ready") == 0) {
+        return (void *)ggml_backend_cuda_devlaunch_ready;
+    }
+    if (strcmp(name, "ggml_backend_cuda_devlaunch_queue") == 0) {
+        return (void *)ggml_backend_cuda_devlaunch_queue;
+    }
+    if (strcmp(name, "ggml_backend_cuda_devlaunch_release") == 0) {
+        return (void *)ggml_backend_cuda_devlaunch_release;
+    }
     if (strcmp(name, "ggml_backend_dev_free_vram") == 0) {
         return (void *)ggml_backend_cuda_device_free_vram;
     }
