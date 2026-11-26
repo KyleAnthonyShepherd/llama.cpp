@@ -1247,6 +1247,76 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+#define GGML_NVFP4_AVX512 1
+
+// 64 codes of one NVFP4 block in Q8_0 element order: element 16s + j (j < 8) is the low nibble of qs[8s + j],
+// element 16s + 8 + j the high nibble. vpmultishiftqb takes each nibble out of qword s at bit 8j or 8j + 4.
+// The upper bits of each byte are junk: the |value| table repeats every 8 entries and bit 3 is the sign.
+static inline __m512i nvfp4_codes_avx512(const block_nvfp4 * GGML_RESTRICT xb) {
+    const __m512i idx   = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+    const __m512i shift = _mm512_setr_epi64(
+        0x3830282018100800LL, 0x3c342c241c140c04LL, 0x3830282018100800LL, 0x3c342c241c140c04LL,
+        0x3830282018100800LL, 0x3c342c241c140c04LL, 0x3830282018100800LL, 0x3c342c241c140c04LL);
+    const __m512i q = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) xb->qs));
+    return _mm512_multishift_epi64_epi8(shift, _mm512_permutexvar_epi64(idx, q));
+}
+
+// sum of |w| * (+-y) per 4 elements: lane l holds elements 4l..4l+3, so sub-block s is lanes 4s..4s+3
+static inline __m512i nvfp4_dot_avx512(__m512i codes, __m512i wabs, const block_q8_0 * GGML_RESTRICT yb) {
+    const __m512i y = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) yb[0].qs)),
+                                         _mm256_loadu_si256((const __m256i *) yb[1].qs), 1);
+    const __mmask64 neg = _mm512_test_epi8_mask(codes, _mm512_set1_epi8(8));
+    return _mm512_dpbusd_epi32(_mm512_setzero_si512(), wabs, _mm512_mask_sub_epi8(y, neg, _mm512_setzero_si512(), y));
+}
+
+// scale of sub-block s in lanes 4s..4s+3
+static inline __m512 nvfp4_scales_avx512(const block_nvfp4 * GGML_RESTRICT xb, const block_q8_0 * GGML_RESTRICT yb) {
+    const __m512i idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const float dy0 = GGML_CPU_FP16_TO_FP32(yb[0].d);
+    const float dy1 = GGML_CPU_FP16_TO_FP32(yb[1].d);
+    const __m128 d = _mm_setr_ps(GGML_CPU_UE4M3_TO_FP32(xb->d[0]) * dy0, GGML_CPU_UE4M3_TO_FP32(xb->d[1]) * dy0,
+                                 GGML_CPU_UE4M3_TO_FP32(xb->d[2]) * dy1, GGML_CPU_UE4M3_TO_FP32(xb->d[3]) * dy1);
+    return _mm512_permutexvar_ps(idx, _mm512_castps128_ps512(d));
+}
+
+static void ggml_vec_dot_nvfp4_q8_0_avx512(int nb, float * GGML_RESTRICT s, const block_nvfp4 * GGML_RESTRICT x, const block_q8_0 * GGML_RESTRICT y) {
+    const __m512i lut = _mm512_set1_epi64(0x0c08060403020100LL);
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        const __m512i c0 = nvfp4_codes_avx512(&x[ib]);
+        const __m512i c1 = nvfp4_codes_avx512(&x[ib + 1]);
+        const __m512i p0 = nvfp4_dot_avx512(c0, _mm512_permutexvar_epi8(c0, lut), &y[2*ib]);
+        const __m512i p1 = nvfp4_dot_avx512(c1, _mm512_permutexvar_epi8(c1, lut), &y[2*ib + 2]);
+        acc0 = _mm512_fmadd_ps(nvfp4_scales_avx512(&x[ib],     &y[2*ib]),     _mm512_cvtepi32_ps(p0), acc0);
+        acc1 = _mm512_fmadd_ps(nvfp4_scales_avx512(&x[ib + 1], &y[2*ib + 2]), _mm512_cvtepi32_ps(p1), acc1);
+    }
+    for (; ib < nb; ++ib) {
+        const __m512i c = nvfp4_codes_avx512(&x[ib]);
+        const __m512i p = nvfp4_dot_avx512(c, _mm512_permutexvar_epi8(c, lut), &y[2*ib]);
+        acc0 = _mm512_fmadd_ps(nvfp4_scales_avx512(&x[ib], &y[2*ib]), _mm512_cvtepi32_ps(p), acc0);
+    }
+    *s = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+}
+
+static void ggml_vec_dot_nvfp4_q8_0_x2_avx512(int nb, float * GGML_RESTRICT s, const block_nvfp4 * GGML_RESTRICT x,
+                                              const block_q8_0 * GGML_RESTRICT y0, const block_q8_0 * GGML_RESTRICT y1) {
+    const __m512i lut = _mm512_set1_epi64(0x0c08060403020100LL);
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m512i c    = nvfp4_codes_avx512(&x[ib]);
+        const __m512i wabs = _mm512_permutexvar_epi8(c, lut);
+        acc0 = _mm512_fmadd_ps(nvfp4_scales_avx512(&x[ib], &y0[2*ib]), _mm512_cvtepi32_ps(nvfp4_dot_avx512(c, wabs, &y0[2*ib])), acc0);
+        acc1 = _mm512_fmadd_ps(nvfp4_scales_avx512(&x[ib], &y1[2*ib]), _mm512_cvtepi32_ps(nvfp4_dot_avx512(c, wabs, &y1[2*ib])), acc1);
+    }
+    s[0] = _mm512_reduce_add_ps(acc0);
+    s[1] = _mm512_reduce_add_ps(acc1);
+}
+#endif
+
 #if defined(__AVX2__)
 // one NVFP4 row against two Q8_0 rows: the 4-bit decode (shuffle bound) is done once for both
 void ggml_vec_dot_nvfp4_q8_0_x2(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy0, const void * GGML_RESTRICT vy1) {
@@ -1258,6 +1328,9 @@ void ggml_vec_dot_nvfp4_q8_0_x2(int n, float * GGML_RESTRICT s, const void * GGM
 
     const int nb = n / QK_NVFP4;
 
+#if defined(GGML_NVFP4_AVX512)
+    ggml_vec_dot_nvfp4_q8_0_x2_avx512(nb, s, x, y0, y1);
+#else
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_fp4);
     const __m128i m4b  = _mm_set1_epi8(0x0f);
     const __m256i mone = _mm256_set1_epi16(1);
@@ -1297,6 +1370,7 @@ void ggml_vec_dot_nvfp4_q8_0_x2(int n, float * GGML_RESTRICT s, const void * GGM
     }
     s[0] = hsum_float_8(acc0);
     s[1] = hsum_float_8(acc1);
+#endif
 }
 #endif
 
@@ -1315,7 +1389,10 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     int ib = 0;
     float sumf = 0;
 
-#if defined(__AVX2__)
+#if defined(GGML_NVFP4_AVX512)
+    ggml_vec_dot_nvfp4_q8_0_avx512(nb, &sumf, x, y);
+    ib = nb;
+#elif defined(__AVX2__)
 
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_fp4);
     const __m128i m4b  = _mm_set1_epi8(0x0f);
