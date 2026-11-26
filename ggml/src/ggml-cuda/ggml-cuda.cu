@@ -1750,7 +1750,62 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 }
 
+// pinned host buffers that kernels can write through their device address (see ggml_backend_cuda_get_tensor_async)
+struct ggml_cuda_host_range {
+    const char * host;
+    size_t       size;
+    char *       dev;
+};
+static std::mutex ggml_cuda_host_ranges_mutex;
+static std::vector<ggml_cuda_host_range> ggml_cuda_host_ranges;
+
+// device address of [ptr, ptr + size) if it lies in one pinned host buffer, else nullptr
+static void * ggml_cuda_host_dev_ptr(const void * ptr, size_t size) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_ranges_mutex);
+    const char * p = (const char *) ptr;
+    for (const auto & r : ggml_cuda_host_ranges) {
+        if (p >= r.host && p + size <= r.host + r.size) {
+            return r.dev + (p - r.host);
+        }
+    }
+    return nullptr;
+}
+
+static __global__ void k_copy_to_host(char * __restrict__ dst, const char * __restrict__ src, size_t n) {
+    const size_t i0     = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    if ((((uintptr_t) dst | (uintptr_t) src) % 16) == 0) {
+        for (size_t i = i0; i < n / 16; i += stride) {
+            ((int4 *) dst)[i] = ((const int4 *) src)[i];
+        }
+        for (size_t i = n / 16 * 16 + i0; i < n; i += stride) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (size_t i = i0; i < n; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+// copy n bytes from device memory to a host buffer through its device address, in stream order
+static void ggml_cuda_copy_to_host(void * dst_dev, const void * src, size_t n, cudaStream_t stream) {
+    const int threads = 256;
+    const int blocks  = (int) std::min<size_t>(32, (n / 16 + threads - 1) / threads + 1);
+    k_copy_to_host<<<blocks, threads, 0, stream>>>((char *) dst_dev, (const char *) src, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_host_ranges_mutex);
+        for (size_t i = 0; i < ggml_cuda_host_ranges.size(); i++) {
+            if (ggml_cuda_host_ranges[i].host == (const char *) buffer->context) {
+                ggml_cuda_host_ranges.erase(ggml_cuda_host_ranges.begin() + i);
+                break;
+            }
+        }
+    }
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -1783,6 +1838,14 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft = buft;
     buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
+
+    void * dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, ptr, 0) == cudaSuccess && dev != nullptr) {
+        std::lock_guard<std::mutex> lock(ggml_cuda_host_ranges_mutex);
+        ggml_cuda_host_ranges.push_back({ (const char *) ptr, size, (char *) dev });
+    } else {
+        (void) cudaGetLastError();
+    }
 
     return buffer;
 }
@@ -3165,6 +3228,14 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    // a small read into a pinned host buffer: a kernel writes it, so the stream does not switch to the copy engine and back
+    if (size > 0 && size <= 256*1024) {
+        if (void * dev = ggml_cuda_host_dev_ptr(data, size)) {
+            ggml_cuda_copy_to_host(dev, (const char *) tensor->data + offset, size, cuda_ctx->stream());
+            return;
+        }
+    }
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
