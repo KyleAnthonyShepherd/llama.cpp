@@ -2813,14 +2813,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * plan = llama_expert_tier_build_plan(ctx0, fetch_ws, 4, selected_experts, n_tokens);
         if (plan) {
             cb(plan, "ffn_moe_fetch_plan", il);
+            // the hot part must come before the plan op in the graph (the plan's uploads overwrite slots it reads)
+            ggml_build_forward_expand(gf, hot);
         }
 
         ggml_tensor * cold = build_experts(cur, 0);
 
+        ggml_tensor * fetch_ids = plan ? llama_expert_tier_build_fetch_wait(ctx0, cold) : nullptr;
+        if (fetch_ids) {
+            // right behind the cold part, so it runs in the cold part's CPU split and does not form one of its own
+            ggml_build_forward_expand(gf, fetch_ids);
+        }
+
         // each draw is non-zero in only one part, so the sum is exact
         experts = ggml_add(ctx0, hot, cold);
         if (plan) {
-            llama_expert_tier_build_fetch_wait(ctx0, cold);
             experts = ggml_add(ctx0, experts, build_experts(cur, 2));
         }
         cb(experts, "ffn_moe_down", il);

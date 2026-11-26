@@ -751,6 +751,10 @@ llama_context::llama_context(
 
     expert_heat_defer = params.expert_heat_defer;
     llama_expert_tier_set_max_tokens(params.expert_tier_max_tokens);
+    // global like the tier table: a draft context (no hot store) must not turn it off
+    if (expert_cache_ok && params.expert_hot_s != 0) {
+        llama_expert_tier_set_fetch(params.expert_fetch);
+    }
 
     if (hparams.n_expert > 0 && !cparams.warmup && expert_cache_ok &&
         (params.expert_heat_log_period != 0 || params.expert_hot_s != 0)) {
@@ -787,6 +791,7 @@ llama_context::llama_context(
             params.expert_hot_s, sync_period,
             params.expert_hyst, params.expert_dwell, pool_shared);
         expert_hotstore->layer_visits = layer_visits;
+        expert_hotstore->heat         = expert_heatmap.get();
         if (looped) {
             LLAMA_LOG_INFO("%s: expert hot store: layers repeat, %s slots, re-sync every %d tokens\n", __func__,
                     pool_shared ? "pooled" : "per-layer", sync_period);
@@ -2878,6 +2883,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    // a prompt right after a short decode: the put-back of the last prompt's slots may still be in flight, and
+    // its slots stay cold until published. Wait for it, so this batch runs on the whole store
+    if (expert_hotstore && expert_hotstore->restore_t0_us > 0 && ubatch.n_tokens >= LLAMA_EXPERT_FETCH_MIN_TOKENS) {
+        synchronize();
+        expert_hotstore->poll_swaps(true);
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -2935,6 +2947,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             fflush(xf);
         }
+    }
+    // decode starts: the fetch lane's admissions were for the prompt, put the store back as it was before it.
+    // Two small batches in a row: the server sends the last tokens of a prompt as a small batch of their own
+    if (expert_hotstore) {
+        expert_hotstore->small_run = ubatch.n_tokens < LLAMA_EXPERT_FETCH_MIN_TOKENS ? expert_hotstore->small_run + 1 : 0;
+    }
+    if (expert_hotstore && expert_hotstore->admit_active && expert_hotstore->small_run >= 2) {
+        synchronize();
+        expert_hotstore->admit_restore();
+    } else if (expert_hotstore && expert_hotstore->restore_t0_us > 0 && ubatch.n_tokens < LLAMA_EXPERT_FETCH_MIN_TOKENS) {
+        // publish the put-back slots once copied, also without periodic resyncs (--expert-sync -1)
+        synchronize();
+        expert_hotstore->poll_swaps(false);
     }
     if (expert_heatmap && expert_hotstore) {
         if (!expert_hotstore->is_filled) {
@@ -5842,6 +5867,7 @@ llama_context_params llama_context_default_params() {
         /*.n_expert_prefetch           =*/ 0,
         /*.n_ubatch_gen                =*/ 0,
         /*.n_seq_alloc                 =*/ 0,
+        /*.expert_fetch                =*/ 0,
     };
 
     return result;

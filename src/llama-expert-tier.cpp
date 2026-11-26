@@ -1,4 +1,5 @@
 #include "llama-expert-tier.h"
+#include "llama-expert-hotstore.h"
 #include "llama-ext.h"
 #include "llama-impl.h"
 
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -22,24 +24,51 @@ namespace {
         ggml_tensor * dst_hot;    // [ne0, ne1, hot_s]
         ggml_tensor * hot_lut;    // f32 [n_experts]
         ggml_tensor * cold_mask;  // f32 [n_experts] (read as int zero-check by cold op)
-        ggml_tensor * stage = nullptr; // [ne0, ne1, fetch slots] or nullptr
+        int           il = -1;    // layer of the weight in the hot store
     };
 
     // the expert weights of one FFN, for the fetch plan op (stable address: the op keeps a pointer)
     struct fetch_ffn {
-        std::vector<ggml_tensor *> ws;
+        std::vector<ggml_tensor *> ws;  // model tensors
+        std::vector<ggml_tensor *> dst; // their hot tensors
+        int il = -1;
     };
     std::deque<fetch_ffn> g_fetch_ffns;
     std::unordered_map<ggml_tensor *, fetch_ffn *> g_fetch_by_w;
-    ggml_backend_t g_fetch_backend = nullptr;
+    ggml_backend_t          g_fetch_backend = nullptr;
+    llama_expert_hotstore * g_store         = nullptr;
+
+    // --expert-fetch: -1 auto, 0 off, N = at most N uploads per visit. g_fetch_max is what auto resolved to
+    std::atomic<int32_t> g_fetch_req{0};
+    int32_t              g_fetch_max = 0;
+
+    // below this batch the third part and the upload wait cost more than the CPU time they save (speculative verify,
+    // hydra steps: -17..-20% decode at 2-8 tokens, PLAN-fetch-lane.md section 6.3)
+    constexpr int64_t FETCH_MIN_TOKENS = LLAMA_EXPERT_FETCH_MIN_TOKENS;
+    // the lane is measured up to here; a larger batch takes the full expert upload
+    constexpr int32_t FETCH_TIER_CAP = 512;
+
+    // Cost model of the lane. The rates start from the probe at load and follow the measured uploads and cold parts.
+    struct fetch_rates {
+        double bulk_bps = 0.0; // single slices with nothing else running (probe): the full upload's rate
+        double pcie_bps = 0.0; // the worker's uploads during lane batches
+        double row_s_b  = 0.0; // CPU s per row per weight byte of the cold part
+        int    n_pcie   = 0;
+        int    n_row    = 0;
+        int32_t limit   = 0;   // largest batch where the lane beats the full upload
+        bool    fixed   = false;
+        double  eff     = 1.0; // measured lane visit time / modeled, for the limit
+        int     n_eff   = 0;
+    } g_rate;
+    constexpr double FETCH_CPU_BPS = 30e9; // first read of an expert's bytes by the CPU, small next to the rows
 
     struct fetch_stats {
         std::atomic<int64_t> visits{0}, planned{0}, experts{0}, cold{0};
         std::atomic<int64_t> bytes{0}, us{0}, wait_us{0};
     } g_fetch_st;
 
-    // Upload worker for weights in pageable memory: a pageable cudaMemcpyAsync blocks the calling thread for the
-    // whole copy, so the uploads run on a thread and a stream of their own while the CPU computes the cold experts.
+    // Upload worker: a pageable cudaMemcpyAsync blocks the calling thread for the whole copy, so the uploads run on a
+    // thread and a stream of their own while the CPU computes the cold experts.
     struct fetch_copy {
         ggml_tensor * dst;
         size_t        offs;
@@ -48,17 +77,17 @@ namespace {
     };
     struct fetch_worker {
         ggml_backend_t       up      = nullptr; // own stream on the compute device
-        ggml_backend_event_t ev_free = nullptr; // compute stream: the previous fetch part read its slots
+        ggml_backend_event_t ev_free = nullptr; // compute stream: the work that reads the old slot contents is done
         ggml_backend_event_t ev_done = nullptr; // upload stream: this visit's slots are filled
         std::thread             th;
         std::mutex              m;
         std::condition_variable cv;
         std::vector<fetch_copy> job;
-        int64_t n_post = 0;
-        int64_t n_done = 0;
-        bool    stop   = false;
-        bool    trace  = false;
-        int64_t up_us  = 0; // with trace: time of the last job's uploads, waited for
+        int64_t n_post   = 0;
+        int64_t n_done   = 0;
+        bool    stop     = false;
+        int64_t up_us    = 0; // time and size of the last job's uploads
+        size_t  up_bytes = 0;
 
         void run() {
             for (;;) {
@@ -71,18 +100,21 @@ namespace {
                     }
                     cur.swap(job);
                 }
-                ggml_backend_event_wait(up, ev_free);
+                // wait on the host, so the time below is the copies alone
+                ggml_backend_event_synchronize(ev_free);
                 const auto t0 = std::chrono::steady_clock::now();
+                size_t n = 0;
                 for (const auto & c : cur) {
                     ggml_backend_tensor_set_async(up, c.dst, c.src, c.offs, c.size);
+                    n += c.size;
                 }
-                if (trace) {
-                    ggml_backend_synchronize(up);
-                    up_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-                }
+                ggml_backend_synchronize(up);
+                const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
                 ggml_backend_event_record(ev_done, up);
                 {
                     std::lock_guard<std::mutex> lk(m);
+                    up_us    = us;
+                    up_bytes = n;
                     n_done++;
                 }
                 cv.notify_all();
@@ -91,14 +123,15 @@ namespace {
     };
     std::unique_ptr<fetch_worker> g_worker;
     bool g_fetch_posted = false; // the current visit handed uploads to the worker
-    bool g_fetch_pinned = false; // the expert weights are in pinned host memory (-lm none)
+    bool g_fetch_ab_off = false; // PROBE, see llama_expert_tier_reset_graph()
 
-    // PROBE (LLAMA_EXPERT_FETCH_TRACE=<file>): plan vs measured time per visit, to fit the cost model
-    struct visit_trace {
+    // the current visit, from the plan op to the wait op
+    struct visit_state {
         int    n_tok = 0, n_cold = 0, k = 0, cpu_exp = 0, cpu_rows = 0;
         double bytes = 0, t_cpu_all = 0, t_cpu_left = 0, t_pcie = 0;
-        std::chrono::steady_clock::time_point t_plan_end;
+        std::chrono::steady_clock::time_point t_plan_start, t_plan_end;
     } g_vt;
+    // PROBE (LLAMA_EXPERT_FETCH_TRACE=<file>): plan vs measured time per visit
     FILE * g_trace = nullptr;
 
     std::mutex g_mtx;
@@ -108,6 +141,7 @@ namespace {
     std::unordered_map<ggml_tensor *, ggml_tensor *> g_scale_dev;
 
     std::atomic<int32_t> g_max_tokens{(int32_t) LLAMA_EXPERT_TIER_MAX_TOKENS_DEFAULT};
+    std::atomic<int32_t> g_split_tokens{0};
 
     // One layer's gate/up/down are three calls that pass the same router selection, so the
     // flatten and both gathers off it are identical across them. Hold the last one and reuse
@@ -121,7 +155,7 @@ namespace {
         ggml_tensor * ids_hot  = nullptr;
         // fetch plan of the current visit
         ggml_tensor * plan_sel  = nullptr; // the selection the plan was built for
-        ggml_tensor * ids_stage = nullptr; // i32 [n_expert_used, n_tokens], staging slot or -1
+        ggml_tensor * ids_stage = nullptr; // i32 [n_expert_used, n_tokens], hot slot of a fetched expert or -1
         ggml_tensor * cold_eff  = nullptr; // i32 [n_experts], cold and not fetched
     };
 
@@ -131,9 +165,10 @@ namespace {
 void llama_expert_tier_register(ggml_tensor * src,
                                 ggml_tensor * dst_hot,
                                 ggml_tensor * hot_lut,
-                                ggml_tensor * cold_mask) {
+                                ggml_tensor * cold_mask,
+                                int il) {
     std::lock_guard<std::mutex> lk(g_mtx);
-    g_table[src] = {dst_hot, hot_lut, cold_mask, nullptr};
+    g_table[src] = {dst_hot, hot_lut, cold_mask, il};
 }
 
 void llama_expert_tier_register_scale(ggml_tensor * host, ggml_tensor * dev) {
@@ -141,34 +176,68 @@ void llama_expert_tier_register_scale(ggml_tensor * host, ggml_tensor * dev) {
     g_scale_dev[host] = dev;
 }
 
-void llama_expert_tier_register_stage(ggml_tensor * src, ggml_tensor * stage, ggml_backend_t backend) {
-    std::lock_guard<std::mutex> lk(g_mtx);
-    auto it = g_table.find(src);
-    if (it != g_table.end()) {
-        it->second.stage = stage;
-    }
-    g_fetch_backend = backend;
+static int32_t fetch_limit_calc();
 
-    // LLAMA_EXPERT_FETCH_WORKER=0: queue the uploads from the plan op instead. The worker also helps pinned weights:
-    // queuing ~50 copies costs the plan op ~0.3 ms per visit
-    const char * env = getenv("LLAMA_EXPERT_FETCH_WORKER");
+void llama_expert_tier_set_fetch(int32_t n) {
+    g_fetch_req.store(n, std::memory_order_relaxed);
+}
+
+void llama_expert_tier_set_bulk_rate(double bps) {
+    if (bps > g_rate.bulk_bps && !g_rate.fixed) {
+        g_rate.bulk_bps = bps;
+        g_rate.limit    = fetch_limit_calc();
+    }
+}
+
+bool llama_expert_tier_fetch_on(void) {
+    return g_fetch_req.load(std::memory_order_relaxed) != 0;
+}
+
+void llama_expert_tier_register_fetch(llama_expert_hotstore * store, ggml_backend_t backend, double probe_bps, bool pinned) {
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        g_store         = store;
+        g_fetch_backend = backend;
+    }
+    const int32_t req = g_fetch_req.load(std::memory_order_relaxed);
+    // auto: the cost model and the free slots limit a visit; this only bounds one job of the worker
+    g_fetch_max = req > 0 ? req : 64;
+
+    // the rates outlive a resize of the store; the first registration starts them from the probe
+    if (g_rate.bulk_bps <= 0.0) {
+        g_rate.bulk_bps = probe_bps > 0.0 ? probe_bps : 10e9;
+        g_rate.pcie_bps = g_rate.bulk_bps;
+        // fitted on the pageable lane (PLAN-fetch-lane.md section 6.3), refit from the cold parts of the first visits
+        g_rate.row_s_b  = (pinned ? 7.8 : 14.0) * 1e-12;
+        // debug override: LLAMA_EXPERT_FETCH_RATES=<upload GB/s>,<cold row us/MB>[,<bulk GB/s>] fixes the rates, so
+        // the plans and repeat runs do not depend on timing
+        if (const char * e = getenv("LLAMA_EXPERT_FETCH_RATES")) {
+            double up = 0.0, row = 0.0, bulk = 0.0;
+            const int n = sscanf(e, "%lf,%lf,%lf", &up, &row, &bulk);
+            if (n >= 2 && up > 0.0 && row > 0.0) {
+                g_rate.pcie_bps = up * 1e9;
+                g_rate.row_s_b  = row * 1e-12;
+                g_rate.bulk_bps = n >= 3 && bulk > 0.0 ? bulk * 1e9 : g_rate.bulk_bps;
+                g_rate.fixed    = true;
+            }
+        }
+        g_rate.limit = fetch_limit_calc();
+    }
+
     ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
-    const bool pinned = dev && src->buffer && ggml_backend_dev_host_buffer_type(dev) == ggml_backend_buffer_get_type(src->buffer);
-    const bool want = env ? atoi(env) != 0 : true;
-    g_fetch_pinned = pinned;
-    if (want && dev && !g_worker) {
+    if (dev && !g_worker) {
         auto w = std::make_unique<fetch_worker>();
         w->up      = ggml_backend_dev_init(dev, nullptr);
         w->ev_free = w->up ? ggml_backend_event_new(dev) : nullptr;
         w->ev_done = w->up ? ggml_backend_event_new(dev) : nullptr;
         if (w->up && w->ev_free && w->ev_done) {
             if (const char * tf = getenv("LLAMA_EXPERT_FETCH_TRACE")) {
-                g_trace  = g_trace ? g_trace : fopen(tf, "w");
-                w->trace = g_trace != nullptr;
+                g_trace = g_trace ? g_trace : fopen(tf, "w");
             }
             w->th = std::thread([p = w.get()] { p->run(); });
             g_worker = std::move(w);
-            LLAMA_LOG_INFO("%s: expert fetch lane: uploads from a worker thread (weights %s)\n", __func__, pinned ? "pinned" : "pageable");
+            LLAMA_LOG_INFO("%s: expert fetch lane: up to %d uploads per visit into the hot slots (weights %s), lane up to %d tokens\n",
+                    __func__, g_fetch_max, pinned ? "pinned" : "pageable", g_rate.limit);
         } else {
             if (w->ev_free) { ggml_backend_event_free(w->ev_free); }
             if (w->ev_done) { ggml_backend_event_free(w->ev_done); }
@@ -203,11 +272,22 @@ void llama_expert_tier_clear() {
     g_fetch_by_w.clear();
     g_fetch_ffns.clear();
     g_fetch_backend = nullptr;
+    g_store         = nullptr;
     g_memo = {};
 }
 
 void llama_expert_tier_reset_graph() {
     g_memo = {};
+
+    // PROBE (LLAMA_EXPERT_FETCH_AB_FILE=<path>): no lane in graphs built while the file exists, for in-process A/B
+    static const char * ab_file = getenv("LLAMA_EXPERT_FETCH_AB_FILE");
+    if (ab_file) {
+        FILE * f = fopen(ab_file, "rb");
+        g_fetch_ab_off = f != nullptr;
+        if (f) {
+            fclose(f);
+        }
+    }
 }
 
 // a later visit of a shared layer weight (looped layers) holds a whole-tensor view of it
@@ -293,6 +373,11 @@ static bool tier_lookup(ggml_tensor * w, int64_t n_tokens, tier_entry & ent) {
         }
         return false;
     }
+    // a grown ubatch above the split size runs on the tier only while the lane beats the full upload
+    const int32_t n_split = g_split_tokens.load(std::memory_order_relaxed);
+    if (n_split > 0 && n_tokens > n_split && (!g_worker || g_fetch_ab_off || n_tokens > g_rate.limit)) {
+        return false;
+    }
 
     {
         std::lock_guard<std::mutex> lk(g_mtx);
@@ -346,24 +431,44 @@ static void tier_memo_update(ggml_context * ctx, const tier_entry & ent, ggml_te
     }
 }
 
-int llama_expert_tier_fetch_slots(void) {
-    static const int n = [] {
-        const char * e = getenv("LLAMA_EXPERT_FETCH");
-        return e ? std::max(0, atoi(e)) : 0;
-    }();
-    return n;
+static void fetch_ewma(double & v, int & n, double x) {
+    // the start value counts as one sample, so the first measurements move it fast
+    const double a = std::max(0.1, 1.0 / (n + 2));
+    v += a * (x - v);
+    n++;
 }
 
-static double fetch_env(const char * name, double def) {
-    const char * e = getenv(name);
-    return e ? atof(e) : def;
+// Largest batch where the lane beats the full upload of the layer. Per visit and weight byte, for n tokens with
+// uniform picks: the full upload moves all E experts at the bulk rate; the lane splits the u cold experts it sees
+// between the CPU (c each, with r rows) and the link (p each) at the best ratio, u c p / (c + p).
+// The expert bytes and the visits per token cancel out.
+static int32_t fetch_limit_calc() {
+    const llama_expert_hotstore * st = g_store;
+    if (!st || st->n_experts <= 0 || g_rate.bulk_bps <= 0.0 || g_rate.pcie_bps <= 0.0) {
+        return FETCH_TIER_CAP;
+    }
+    const double E = st->n_experts;
+    const double h = std::min<double>(std::max(st->hot_s, 0), E - 1);
+    const double k = st->n_expert_used;
+    // a slow probe (first touch, a busy bus) reads low; the lane's own uploads share the link with the CPU, so they bound it from below
+    const double t_full = E / std::max(g_rate.bulk_bps, g_rate.pcie_bps);
+    const double p = 1.0 / g_rate.pcie_bps;
+    int32_t lim = 0;
+    for (int n = (int) FETCH_MIN_TOKENS; n <= FETCH_TIER_CAP; n += 8) {
+        const double u = (E - h) * (1.0 - std::pow(1.0 - k / E, n));
+        const double r = n * k * (E - h) / E / std::max(u, 1e-9);
+        const double c = 1.0 / FETCH_CPU_BPS + r * g_rate.row_s_b;
+        if (g_rate.eff * u * c * p / (c + p) >= t_full) {
+            break;
+        }
+        lim = n;
+    }
+    return lim;
 }
 
 int32_t llama_expert_tier_fetch_lane(void) {
-    return llama_expert_tier_fetch_slots() > 0 ? (int32_t) fetch_env("LLAMA_EXPERT_FETCH_TIER", 512) : 0;
+    return g_worker && g_store ? FETCH_TIER_CAP : 0;
 }
-
-static std::atomic<int32_t> g_split_tokens{0};
 
 void llama_expert_tier_set_split_max(int32_t n) {
     g_split_tokens.store(n, std::memory_order_relaxed);
@@ -375,9 +480,9 @@ int32_t llama_expert_tier_split_max(void) {
     return s > 0 ? std::min(s, m) : m;
 }
 
-// One visit: count the rows of each cold expert, move the experts that cost the CPU more than the link to the
-// fetch lane (most rows first) while the link stays below the CPU's remaining time, write the staging ids and
-// the reduced cold mask, and hand the uploads to the worker (or queue them on the compute stream without one).
+// One visit: count the rows of each expert, move the cold experts that cost the CPU more than the link to the
+// fetch lane (most rows first) while the link stays below the CPU's remaining time, let the hot store give them
+// slots, write the slot ids and the reduced cold mask, and hand the uploads to the worker.
 static void tier_plan_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(nth);
     if (ith != 0) {
@@ -385,11 +490,8 @@ static void tier_plan_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
     }
     const auto t0 = std::chrono::steady_clock::now();
 
-    // fitted with LLAMA_EXPERT_FETCH_TRACE (PLAN-fetch-lane.md section 6): from mmap the worker uploads at ~6 GB/s
-    // and its staging copies slow the CPU rows
-    static const double pcie_bps = fetch_env("LLAMA_EXPERT_FETCH_PCIE_GBS", g_fetch_pinned ? 9.5 : 6.0) * 1e9;
-    static const double cpu_bps  = fetch_env("LLAMA_EXPERT_FETCH_CPU_GBS", 30.0) * 1e9;
-    static const double row_s_b  = fetch_env("LLAMA_EXPERT_FETCH_ROW_US_MB", g_fetch_pinned ? 7.8 : 14.0) * 1e-6 / 1e6; // CPU s per row per weight byte
+    const double pcie_bps = g_rate.pcie_bps;
+    const double row_s_b  = g_rate.row_s_b;
 
     const fetch_ffn   * ffn  = (const fetch_ffn *) userdata;
     const ggml_tensor * ids  = dst->src[0];
@@ -403,29 +505,21 @@ static void tier_plan_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
     int32_t * ce = st + (size_t) n_eu * n_tok;
     const int32_t * cm = (const int32_t *) mask->data;
 
-    std::vector<ggml_tensor *> stages(ffn->ws.size(), nullptr);
     size_t bytes = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_mtx);
-        for (size_t i = 0; i < ffn->ws.size(); ++i) {
-            auto it = g_table.find(tier_key(ffn->ws[i]));
-            stages[i] = it != g_table.end() ? it->second.stage : nullptr;
-            bytes += ffn->ws[i]->nb[2];
-        }
-    }
-    int n_slots = INT32_MAX;
-    for (ggml_tensor * s : stages) {
-        n_slots = s ? std::min(n_slots, (int) s->ne[2]) : 0;
-    }
-    if (g_fetch_backend == nullptr) {
-        n_slots = 0;
+    for (const ggml_tensor * w : ffn->ws) {
+        bytes += w->nb[2];
     }
 
+    // admit() changes the host cold mask, but this visit's hot part already ran on the old one
+    std::vector<uint8_t> cold0(n_exp);
     std::vector<int32_t> cnt(n_exp, 0);
+    for (int e = 0; e < n_exp; ++e) {
+        cold0[e] = cm[e] != 0;
+    }
     for (int t = 0; t < n_tok; ++t) {
         for (int j = 0; j < n_eu; ++j) {
             const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + j*ids->nb[0]);
-            if (e >= 0 && e < n_exp && cm[e] != 0) {
+            if (e >= 0 && e < n_exp) {
                 cnt[e]++;
             }
         }
@@ -434,54 +528,67 @@ static void tier_plan_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
     std::vector<int32_t> order;
     double t_cpu = 0.0;
     for (int e = 0; e < n_exp; ++e) {
-        if (cnt[e] > 0) {
+        if (cnt[e] > 0 && cold0[e]) {
             order.push_back(e);
-            t_cpu += bytes/cpu_bps + cnt[e]*bytes*row_s_b;
+            t_cpu += bytes/FETCH_CPU_BPS + cnt[e]*bytes*row_s_b;
         }
     }
     std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return cnt[a] > cnt[b]; });
 
-    std::vector<int32_t> slot(n_exp, -1);
     const double t_cpu_all = t_cpu;
+    std::vector<int32_t> want;
     double t_pcie = 0.0;
-    int k = 0;
     for (int32_t e : order) {
-        if (k >= n_slots) {
+        if ((int) want.size() >= g_fetch_max) {
             break;
         }
-        const double c = bytes/cpu_bps + cnt[e]*bytes*row_s_b;
+        const double c = bytes/FETCH_CPU_BPS + cnt[e]*bytes*row_s_b;
         const double p = bytes/pcie_bps;
         if (t_pcie + p > t_cpu - c) {
             break;
         }
         t_pcie += p;
         t_cpu  -= c;
-        slot[e] = k++;
+        want.push_back(e);
+    }
+
+    std::vector<int32_t> slot(want.size(), -1);
+    if (!want.empty() && g_store) {
+        g_store->admit(ffn->il, cnt.data(), want.data(), (int) want.size(), slot.data());
+    }
+    std::vector<int32_t> fslot(n_exp, -1);
+    int k = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        if (slot[i] >= 0) {
+            fslot[want[i]] = slot[i];
+            k++;
+        }
     }
 
     for (int t = 0; t < n_tok; ++t) {
         for (int j = 0; j < n_eu; ++j) {
             const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + j*ids->nb[0]);
-            st[t*n_eu + j] = e >= 0 && e < n_exp ? slot[e] : -1;
+            st[t*n_eu + j] = e >= 0 && e < n_exp ? fslot[e] : -1;
         }
     }
     for (int e = 0; e < n_exp; ++e) {
-        ce[e] = cm[e] != 0 && slot[e] < 0 ? 1 : 0;
+        ce[e] = cold0[e] && fslot[e] < 0 ? 1 : 0;
     }
 
     std::vector<fetch_copy> copies;
     for (int e = 0; e < n_exp; ++e) {
-        if (slot[e] < 0) {
+        if (fslot[e] < 0) {
             continue;
         }
         for (size_t i = 0; i < ffn->ws.size(); ++i) {
             const ggml_tensor * w = ffn->ws[i];
-            copies.push_back({ stages[i], (size_t) slot[e]*stages[i]->nb[2], (const char *) w->data + (size_t) e*w->nb[2], (size_t) w->nb[2] });
+            copies.push_back({ ffn->dst[i], (size_t) fslot[e]*ffn->dst[i]->nb[2], (const char *) w->data + (size_t) e*w->nb[2], (size_t) w->nb[2] });
         }
     }
     g_fetch_posted = false;
     if (g_worker && !copies.empty()) {
-        // the slots are free once the compute stream is past the previous visit's fetch part
+        // the slots may be overwritten once the compute stream is past the work queued so far, which includes this
+        // visit's hot part (built before the plan) and the earlier readers of the victims
         ggml_backend_event_record(g_worker->ev_free, g_fetch_backend);
         {
             std::lock_guard<std::mutex> lk(g_worker->m);
@@ -490,36 +597,31 @@ static void tier_plan_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
         }
         g_worker->cv.notify_all();
         g_fetch_posted = true;
-    } else {
-        for (const auto & c : copies) {
-            ggml_backend_tensor_set_async(g_fetch_backend, c.dst, c.src, c.offs, c.size);
-        }
     }
 
-    if (g_trace) {
-        g_vt = {};
-        g_vt.n_tok  = n_tok;
-        g_vt.n_cold = (int) order.size();
-        g_vt.k      = k;
-        for (int32_t e : order) {
-            if (slot[e] < 0) {
-                g_vt.cpu_exp++;
-                g_vt.cpu_rows += cnt[e];
-            }
+    g_vt = {};
+    g_vt.n_tok  = n_tok;
+    g_vt.n_cold = (int) order.size();
+    g_vt.k      = k;
+    for (int32_t e : order) {
+        if (fslot[e] < 0) {
+            g_vt.cpu_exp++;
+            g_vt.cpu_rows += cnt[e];
         }
-        g_vt.bytes      = (double) bytes;
-        g_vt.t_cpu_all  = t_cpu_all;
-        g_vt.t_cpu_left = t_cpu;
-        g_vt.t_pcie     = t_pcie;
-        g_vt.t_plan_end = std::chrono::steady_clock::now();
     }
+    g_vt.bytes      = (double) bytes;
+    g_vt.t_cpu_all  = t_cpu_all;
+    g_vt.t_cpu_left = g_vt.cpu_exp*bytes/FETCH_CPU_BPS + g_vt.cpu_rows*bytes*row_s_b;
+    g_vt.t_pcie     = k*bytes/pcie_bps;
+    g_vt.t_plan_start = t0;
+    g_vt.t_plan_end   = std::chrono::steady_clock::now();
 
     g_fetch_st.visits++;
     g_fetch_st.cold    += (int64_t) order.size();
     g_fetch_st.planned += k > 0 ? 1 : 0;
     g_fetch_st.experts += k;
     g_fetch_st.bytes   += (int64_t) k * bytes;
-    g_fetch_st.us      += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    g_fetch_st.us      += std::chrono::duration_cast<std::chrono::microseconds>(g_vt.t_plan_end - t0).count();
 }
 
 void llama_expert_tier_fetch_log(void) {
@@ -531,6 +633,8 @@ void llama_expert_tier_fetch_log(void) {
             (long long) v, (long long) g_fetch_st.planned.load(), (long long) g_fetch_st.experts.load(), (long long) g_fetch_st.cold.load(),
             100.0 * g_fetch_st.experts.load() / std::max<int64_t>(1, g_fetch_st.cold.load()),
             g_fetch_st.bytes.load() / 1048576.0, g_fetch_st.us.load() / 1e3, (double) g_fetch_st.us.load() / v, g_fetch_st.wait_us.load() / 1e3);
+    LLAMA_LOG("expert fetch: rates: bulk %.2f GB/s, lane uploads %.2f GB/s (%d samples), cold rows %.1f us/MB (%d samples), visits %.2fx the model, lane up to %d tokens\n",
+            g_rate.bulk_bps / 1e9, g_rate.pcie_bps / 1e9, g_rate.n_pcie, g_rate.row_s_b * 1e12, g_rate.n_row, g_rate.eff, g_rate.limit);
 }
 
 ggml_tensor * llama_expert_tier_build_plan(ggml_context * ctx,
@@ -538,19 +642,19 @@ ggml_tensor * llama_expert_tier_build_plan(ggml_context * ctx,
                                            int n_ws,
                                            ggml_tensor * ids,
                                            int64_t n_tokens) {
-    // below ~16 tokens the third part and the upload wait cost more than the CPU time saved (speculative verify,
-    // hydra steps: -17..-20% decode at 2-8 tokens)
-    static const int64_t min_tokens = (int64_t) fetch_env("LLAMA_EXPERT_FETCH_MIN_TOKENS", 16);
-
     g_memo.plan_sel  = nullptr;
     g_memo.ids_stage = nullptr;
     g_memo.cold_eff  = nullptr;
 
-    if (llama_expert_tier_fetch_slots() <= 0 || n_tokens < min_tokens || n_ws <= 0) {
+    if (!g_worker || !g_store || g_fetch_max <= 0 || n_tokens < FETCH_MIN_TOKENS || n_ws <= 0) {
         return nullptr;
     }
 
-    std::vector<ggml_tensor *> wv;
+    if (g_fetch_ab_off) {
+        return nullptr;
+    }
+
+    fetch_ffn  cand;
     tier_entry ent0 = {};
     {
         std::lock_guard<std::mutex> lk(g_mtx);
@@ -559,15 +663,17 @@ ggml_tensor * llama_expert_tier_build_plan(ggml_context * ctx,
                 continue;
             }
             auto it = g_table.find(tier_key(ws[i]));
-            if (it == g_table.end() || it->second.stage == nullptr) {
+            if (it == g_table.end()) {
                 return nullptr;
             }
-            if (wv.empty()) {
-                ent0 = it->second;
+            if (cand.ws.empty()) {
+                ent0    = it->second;
+                cand.il = it->second.il;
             }
-            wv.push_back(ws[i]);
+            cand.ws.push_back(tier_key(ws[i]));
+            cand.dst.push_back(it->second.dst_hot);
         }
-        if (wv.empty() || g_fetch_backend == nullptr) {
+        if (cand.ws.empty() || cand.il < 0 || g_fetch_backend == nullptr) {
             return nullptr;
         }
     }
@@ -575,18 +681,18 @@ ggml_tensor * llama_expert_tier_build_plan(ggml_context * ctx,
     fetch_ffn * ffn = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mtx);
-        auto it = g_fetch_by_w.find(tier_key(wv[0]));
+        auto it = g_fetch_by_w.find(cand.ws[0]);
         if (it == g_fetch_by_w.end()) {
-            g_fetch_ffns.push_back({wv});
+            g_fetch_ffns.push_back(std::move(cand));
             ffn = &g_fetch_ffns.back();
-            g_fetch_by_w[tier_key(wv[0])] = ffn;
+            g_fetch_by_w[ffn->ws[0]] = ffn;
         } else {
             ffn = it->second;
         }
     }
 
     const int64_t n_eu  = ids->ne[0];
-    const int64_t n_exp = wv[0]->ne[2];
+    const int64_t n_exp = ffn->ws[0]->ne[2];
 
     ggml_tensor * args[2] = { ids, ent0.cold_mask };
     ggml_tensor * plan = ggml_custom_4d(ctx, GGML_TYPE_I32, n_eu*n_tokens + n_exp, 1, 1, 1, args, 2, tier_plan_op, 1, ffn);
@@ -599,8 +705,8 @@ ggml_tensor * llama_expert_tier_build_plan(ggml_context * ctx,
     return plan;
 }
 
-// After the cold part on the CPU: wait for the worker's uploads of this visit and order the compute stream behind
-// them, then pass the staging ids on to the fetch part.
+// After the cold part on the CPU: refit the row cost from its time, wait for the worker's uploads of this visit,
+// order the compute stream behind them and behind the changed LUT rows, then pass the slot ids to the fetch part.
 static void tier_fetch_wait_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
     GGML_UNUSED(nth);
     GGML_UNUSED(userdata);
@@ -608,36 +714,65 @@ static void tier_fetch_wait_op(ggml_tensor * dst, int ith, int nth, void * userd
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    const double t_cold = std::chrono::duration<double>(t0 - g_vt.t_plan_end).count();
+    if (g_vt.cpu_rows > 0 && g_vt.bytes > 0.0) {
+        const double base = g_vt.cpu_exp * g_vt.bytes / FETCH_CPU_BPS;
+        if (t_cold > base && !g_rate.fixed) {
+            fetch_ewma(g_rate.row_s_b, g_rate.n_row, (t_cold - base) / (g_vt.cpu_rows * g_vt.bytes));
+        }
+    }
+
     const bool posted = g_fetch_posted && g_worker;
+    double up_ms = 0.0;
     if (posted) {
+        size_t up_bytes = 0;
+        int64_t up_us   = 0;
         {
             std::unique_lock<std::mutex> lk(g_worker->m);
             g_worker->cv.wait(lk, [] { return g_worker->n_done == g_worker->n_post; });
+            up_bytes = g_worker->up_bytes;
+            up_us    = g_worker->up_us;
         }
         ggml_backend_event_wait(g_fetch_backend, g_worker->ev_done);
         g_fetch_posted = false;
         g_fetch_st.wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        // a few small copies time the call overhead, not the link
+        if (up_us > 0 && up_bytes >= (4u << 20) && !g_rate.fixed) {
+            fetch_ewma(g_rate.pcie_bps, g_rate.n_pcie, up_bytes / (up_us * 1e-6));
+        }
+        up_ms = up_us / 1e3;
     }
+    if (g_store) {
+        g_store->admit_flush(g_fetch_backend);
+    }
+    g_rate.limit = fetch_limit_calc();
+
     if (g_trace) {
         // n_tok n_cold k cpu_exp cpu_rows bytes_per_expert | model ms: cpu_all cpu_left pcie | measured ms: cold part, upload, wait
         const auto t1 = std::chrono::steady_clock::now();
         fprintf(g_trace, "%d %d %d %d %d %.0f %.3f %.3f %.3f %.3f %.3f %.3f\n", g_vt.n_tok, g_vt.n_cold, g_vt.k, g_vt.cpu_exp, g_vt.cpu_rows, g_vt.bytes,
-                g_vt.t_cpu_all*1e3, g_vt.t_cpu_left*1e3, g_vt.t_pcie*1e3,
-                std::chrono::duration<double, std::milli>(t0 - g_vt.t_plan_end).count(),
-                posted ? g_worker->up_us/1e3 : 0.0, std::chrono::duration<double, std::milli>(t1 - t0).count());
+                g_vt.t_cpu_all*1e3, g_vt.t_cpu_left*1e3, g_vt.t_pcie*1e3, t_cold*1e3, up_ms, std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    // the model leaves out the plan, the waits and the split overheads: scale the limit by what a visit really took
+    const double t_model = std::max(g_vt.t_cpu_left, g_vt.t_pcie);
+    if (t_model > 0.5e-3 && !g_rate.fixed) {
+        const double t_visit = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_vt.t_plan_start).count();
+        fetch_ewma(g_rate.eff, g_rate.n_eff, std::min(4.0, std::max(0.5, t_visit / t_model)));
+        g_rate.limit = fetch_limit_calc();
     }
     memcpy(dst->data, dst->src[0]->data, ggml_nbytes(dst));
 }
 
-void llama_expert_tier_build_fetch_wait(ggml_context * ctx, ggml_tensor * cold) {
+ggml_tensor * llama_expert_tier_build_fetch_wait(ggml_context * ctx, ggml_tensor * cold) {
     if (!g_worker || g_memo.ids_stage == nullptr) {
-        return;
+        return nullptr;
     }
     ggml_tensor * plan = g_memo.ids_stage->view_src;
     ggml_tensor * args[2] = { plan, cold };
     ggml_tensor * ids = ggml_custom_4d(ctx, GGML_TYPE_I32, g_memo.ids_stage->ne[0], g_memo.ids_stage->ne[1], 1, 1, args, 2, tier_fetch_wait_op, 1, nullptr);
     ggml_set_name(ids, "ffn_moe_fetch_ids");
     g_memo.ids_stage = ids;
+    return ids;
 }
 
 ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
@@ -672,8 +807,9 @@ ggml_tensor * llama_expert_tier_build_part(ggml_context * ctx,
     const bool planned = g_memo.plan_sel == ids && g_memo.ids_stage != nullptr;
 
     if (part == LLAMA_EXPERT_TIER_FETCH) {
-        GGML_ASSERT(planned && ent.stage != nullptr);
-        ggml_tensor * res = ggml_mul_mat_id(ctx, ent.stage, cur, g_memo.ids_stage);
+        GGML_ASSERT(planned);
+        // the fetched experts sit in the hot slots the plan admitted them to
+        ggml_tensor * res = ggml_mul_mat_id(ctx, ent.dst_hot, cur, g_memo.ids_stage);
         if (w_s) {
             ggml_tensor * s = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, w_s, 1, n_experts, 1), 1, n_experts, n_tokens, 1);
             res = ggml_mul(ctx, res, ggml_get_rows(ctx, s, ids));

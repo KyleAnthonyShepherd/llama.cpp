@@ -122,8 +122,8 @@ LLAMA_API int32_t llama_expert_tier_max_tokens(void);
 // (MMVQ, which has no id compaction). Call it once the hot store exists. Returns the limit now
 LLAMA_API int32_t llama_expert_tier_widen(int32_t n_tokens);
 
-// With the expert fetch lane on (LLAMA_EXPERT_FETCH): the largest batch the tier should serve, as the lane beats the
-// full expert upload up to there (LLAMA_EXPERT_FETCH_TIER, default 512). 0 when the lane is off.
+// With the expert fetch lane on (--expert-fetch): the largest batch the tier may serve (512). A grown ubatch above the
+// split size (llama_expert_tier_set_split_max) takes the lane only up to the crossover the lane's cost model finds. 0 when off.
 LLAMA_API int32_t llama_expert_tier_fetch_lane(void);
 
 // Largest batch that stays on the small generation ubatch (-ubg) and runs as several tier ubatches; a larger one

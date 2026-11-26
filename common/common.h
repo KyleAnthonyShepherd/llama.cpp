@@ -626,6 +626,7 @@ struct common_params {
     int   expert_tier_max_tokens  = 0;      // max batch the tiered path serves, 0 = built-in default
     int   expert_pool             = -1;     // --expert-pool: -1 auto, 0 layer, 1 shared
     int   expert_sync             = 0;      // --expert-sync: hot store re-sync period in tokens, 0 = auto
+    int   expert_fetch            = 0;      // --expert-fetch: -1 auto, 0 off, N = at most N expert uploads per MoE visit
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.

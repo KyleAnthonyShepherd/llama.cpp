@@ -2602,8 +2602,8 @@ private:
         // store serve up to the threshold: short prompts and prompt chunks between two checkpoints use the hot experts
         // too (the tier beats the CPU matmul by 15-30% there, PLAN-ngram-mod-expert-cache.md section 16). Above it
         // the stock path uploads the whole expert tensors, which wins for large batches. At the threshold itself the
-        // two are even. The fetch lane beats the full upload up to 512-token batches (PLAN-fetch-lane.md section 6), but
-        // as one ubatch: a batch above the threshold still grows the small generation ubatch first
+        // two are even. With the fetch lane the tier takes a grown ubatch up to 512 tokens, as long as the lane's cost model
+        // says it beats the full upload (llama_expert_tier_fetch_lane); a batch above the threshold still grows the small generation ubatch first
         if (params_base.expert_hot_s != 0 && params_base.expert_tier_max_tokens == 0 && params_base.op_offload_min_batch > 1) {
             llama_expert_tier_set_split_max(params_base.op_offload_min_batch - 1);
             const int32_t n_tier = llama_expert_tier_widen(std::max(params_base.op_offload_min_batch - 1, llama_expert_tier_fetch_lane()));
