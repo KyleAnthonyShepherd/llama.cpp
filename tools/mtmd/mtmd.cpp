@@ -307,7 +307,19 @@ struct mtmd_image_tokens {
 
     bool can_batch_with(const mtmd_image_tokens & other) {
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
+        if (nx != other.nx || ny != other.ny || pos != other.pos || pos == MTMD_POS_TYPE_CANVAS) {
+            return false;
+        }
+        // a pooling encoder (gemma4v) gives the same token grid for different pixel sizes, but one graph serves one size
+        if (batch_f32.entries.size() != other.batch_f32.entries.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < batch_f32.entries.size(); i++) {
+            if (batch_f32.entries[i].nx() != other.batch_f32.entries[i].nx() || batch_f32.entries[i].ny() != other.batch_f32.entries[i].ny()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     mtmd_image_tokens clone() {

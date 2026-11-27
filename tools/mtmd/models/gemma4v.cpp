@@ -85,7 +85,9 @@ ggml_cgraph * clip_graph_gemma4v::build() {
         const int kernel_size = hparams.n_merge;
         GGML_ASSERT(kernel_size > 0);
 
-        // [n_embd, n_patches] -> [n_patches_x, n_patches_y, n_embd, n_batch]
+        // [n_embd, n_patches*n_batch] -> [n_patches_x, n_patches_y, n_embd, n_batch]
+        // the batch dim must stay outermost: transpose per image, not the flat 2D tensor
+        cur = ggml_reshape_3d(ctx0, cur, n_embd, n_patches, n_batch);
         cur = ggml_cont_4d(ctx0, ggml_transpose(ctx0, cur), n_patches_x, n_patches_y, n_embd, n_batch);
         cur = ggml_pool_2d(ctx0, cur, GGML_OP_POOL_AVG,
                            kernel_size, kernel_size, kernel_size, kernel_size, 0, 0);

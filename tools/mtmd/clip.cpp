@@ -1033,7 +1033,8 @@ ggml_tensor * clip_graph::build_attn(
         }
 
         if (pad_72) {
-            cur = ggml_view_3d(ctx0, cur, d_head_v, cur->ne[1], cur->ne[2], cur->nb[1], cur->nb[2], 0);
+            // keep the batch dim: a batch of images has ne[3] > 1
+            cur = ggml_view_4d(ctx0, cur, d_head_v, cur->ne[1], cur->ne[2], cur->ne[3], cur->nb[1], cur->nb[2], cur->nb[3], 0);
             cur = ggml_cont(ctx0, cur);
         }
 
