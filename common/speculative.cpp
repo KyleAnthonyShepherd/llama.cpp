@@ -232,6 +232,9 @@ struct common_speculative_impl {
             set_state(seq_id_dst, data);
         }
     }
+
+    // (optional) write any deferred draft cache rows of seq_id, before its state is saved
+    virtual void flush(llama_seq_id /*seq_id*/) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2021,6 +2024,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    is_mem_shared = false;   // gemma4
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
     bool    dev_chain     = false;   // --spec-draft-chain: all draft steps in one decode
+    bool    merge_catchup = false;   // the catch-up rows go out with the first draft step (one sequence)
 
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
@@ -2038,8 +2042,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
-    // --spec-draft-chain: the catch-up rows of the last target batch, kept to go out with the next
-    // chain draft instead of in a decode of their own
+    // the catch-up rows of the last target batch, kept to go out with the next draft decode
+    // instead of in a decode of their own (one decode and one graph shape per verify step)
     struct catch_rows {
         std::vector<llama_token> tok;
         std::vector<llama_pos>   pos;
@@ -2121,6 +2125,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 SPC_WRN("%s", "--spec-draft-chain needs a Qwen3.5/3.6 dense MTP head and flash attention, drafting one step at a time\n");
             }
         }
+
+        // LLAMA_MTP_NO_MERGE=1: a catch-up decode of its own (for A/B)
+        merge_catchup = !is_mem_shared && !chain_heads && !dev_chain && getenv("LLAMA_MTP_NO_MERGE") == nullptr;
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
         kept.assign(n_seq, {});
@@ -2267,7 +2274,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             seq_keep = -1;
         }
 
-        const bool keep = dev_chain && seq_keep >= 0 && !is_mem_shared && batch_in.has_token() && !batch_in.has_embd() &&
+        const bool keep = (dev_chain || merge_catchup) && seq_keep >= 0 && !is_mem_shared && batch_in.has_token() && !batch_in.has_embd() &&
             n_tokens <= this->params.n_max + 1;
 
         if (keep) {
@@ -2481,7 +2488,43 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // the kept catch-up of the one drafting sequence goes in front of its first step, when it
+        // ends right before the drafted position; any other kept rows are written on their own
+        llama_seq_id seq_merge = -1;
+        catch_rows   merged;
+        if (merge_catchup) {
+            int n_dp = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting) {
+                    n_dp++;
+                    seq_merge = seq_id;
+                }
+            }
+            if (n_dp != 1) {
+                seq_merge = -1;
+            }
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & kr = kept[seq_id];
+                if (kr.pos.empty()) {
+                    continue;
+                }
+                const auto & dp = dparams[seq_id];
+                if (seq_id == seq_merge && kr.pos.back() + 1 == dp.pos0 && kr.pos.front() == draft_pos_next(seq_id) &&
+                        (int32_t) kr.pos.size() + 1 <= (int32_t) llama_n_batch(ctx_dft)) {
+                    merged = std::move(kr);
+                    kr = {};
+                } else {
+                    flush_kept(seq_id, dp.drafting ? dp.pos0 : std::numeric_limits<llama_pos>::max());
+                }
+            }
+        }
+
         batch.clear();
+
+        for (size_t i = 0; i < merged.pos.size(); ++i) {
+            const int32_t idx = batch.add(merged.tok[i], merged.pos[i], seq_merge, false);
+            batch.set_embd_state(idx, { merged.h.data() + i*n_embd, 1, (size_t) n_embd });
+        }
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
@@ -2654,6 +2697,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h[seq_id_dst]      = verify_h[seq_id_src];
         verify_h_rows[seq_id_dst] = verify_h_rows[seq_id_src];
         kept[seq_id_dst]          = kept[seq_id_src];
+    }
+
+    void flush(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq && !kept[seq_id].pos.empty()) {
+            flush_kept(seq_id, std::numeric_limits<llama_pos>::max());
+        }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
@@ -3992,6 +4041,16 @@ void common_speculative_seq_cp(common_speculative * spec, llama_seq_id seq_id_sr
 
     for (auto & impl : spec->impls) {
         impl->seq_cp(seq_id_src, seq_id_dst);
+    }
+}
+
+void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->flush(seq_id);
     }
 }
 

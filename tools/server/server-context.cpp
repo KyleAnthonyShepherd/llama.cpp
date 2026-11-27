@@ -785,6 +785,8 @@ struct server_slot {
             return false;
         }
 
+        common_speculative_flush(spec, id);
+
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
@@ -5002,6 +5004,8 @@ private:
     bool slot_state_capture(const server_slot & slot, server_prompt_cache_state & state, std::string & err) const {
         const bool has_dft = ctx_dft && ctx_dft != ctx_tgt;
 
+        common_speculative_flush(spec.get(), slot.id);
+
         const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t size_dft = has_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
@@ -5262,6 +5266,7 @@ private:
         n_written = 0;
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
+        common_speculative_flush(spec.get(), slot.id);
         if (ctx_dft != nullptr) {
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
             llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);

@@ -108,6 +108,9 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // seq_id_dst was forked from seq_id_src (llama_memory_seq_cp), give it the same draft state
 void common_speculative_seq_cp(common_speculative * spec, llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
 
+// write any deferred draft cache rows of seq_id (before its draft state is saved)
+void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);
+
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
