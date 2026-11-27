@@ -190,6 +190,7 @@ llama_kv_cache::llama_kv_cache(
 
                 map_layer_ids[il] = layers.size();
 
+                shared_src.emplace_back(layers.size(), other->map_layer_ids[il_share]);
                 layers.push_back(layer_share);
                 layers.back().il = il;
 
@@ -779,6 +780,8 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
             bool embd_all) {
+    relink_shared();
+
     do {
         balloc.split_reset();
 
@@ -811,11 +814,15 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
 }
 
 llama_memory_context_ptr llama_kv_cache::init_full() {
+    relink_shared();
+
     return std::make_unique<llama_kv_cache_context>(this);
 }
 
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
     GGML_UNUSED(optimize);
+
+    relink_shared();
 
     bool do_shift = get_has_shift();
 
@@ -1272,6 +1279,18 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
+uint32_t llama_kv_cache::get_layout_id() const {
+    return n_relayout + (other ? other->get_layout_id() : 0);
+}
+
+void llama_kv_cache::relink_shared() {
+    for (const auto & [i, i_src] : shared_src) {
+        const uint32_t il = layers[i].il;
+        layers[i]    = other->layers[i_src];
+        layers[i].il = il;
+    }
+}
+
 uint32_t llama_kv_cache::get_n_seq_max() const {
     return n_seq_max;
 }
@@ -1405,6 +1424,15 @@ size_t llama_kv_cache::resize_peak_bytes(uint32_t n_new) const {
 
 bool llama_kv_cache::resize(uint32_t n_new) {
     const uint32_t n_old = get_size();
+
+    // all layers and the cells are the source's: the source resizes, this cache only follows it
+    if (other && shared_src.size() == layers.size()) {
+        relink_shared();
+        if (get_size() != n_new) {
+            LLAMA_LOG_DEBUG("%s: shared cache follows its source at %u cells (asked for %u)\n", __func__, get_size(), n_new);
+        }
+        return true;
+    }
 
     // TODO: [TAG_KV_CACHE_SHARE_CELLS] lift this once cross-cache cell sharing needs it
     if (other) {
@@ -1671,6 +1699,8 @@ bool llama_kv_cache::relayout(uint32_t n_new, const std::vector<ggml_backend_buf
             return false;
         }
     }
+
+    n_relayout++;
 
     // simulated memory (no_alloc): only the sizes change, there is no data to move
     if (ctxs_bufs.no_alloc) {
@@ -3933,6 +3963,10 @@ uint32_t llama_kv_cache_context::get_n_kv_banded(std::vector<int32_t> * order, b
 
 uint32_t llama_kv_cache_context::get_size() const {
     return kv->get_size();
+}
+
+uint32_t llama_kv_cache_context::get_layout_id() const {
+    return kv->get_layout_id();
 }
 
 ggml_type llama_kv_cache_context::type_k() const {
