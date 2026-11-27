@@ -184,19 +184,43 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
 }
 
 // attention over the depth: mix the earlier block outputs and cur with learned queries
-ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
-    ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-    for (ggml_tensor * block : blocks) {
-        states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
+ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tensor *> & blocks) {
+    auto it = mix_stacks.find(blocks);
+    if (it != mix_stacks.end()) {
+        return it->second;
     }
-    states = ggml_rms_norm(ctx0, states, 1e-6f);
+    ggml_tensor * block  = blocks.back();
+    ggml_tensor * normed = mix_normed[block];
+    if (!normed) {
+        normed = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), 1e-6f);
+        mix_normed[block] = normed;
+    }
+    ggml_tensor * stack = normed;
+    if (blocks.size() > 1) {
+        stack = ggml_concat(ctx0, normed, mix_stack(std::vector<ggml_tensor *>(blocks.begin(), blocks.end() - 1)), 1);
+    }
+    mix_stacks[blocks] = stack;
+    return stack;
+}
+
+ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+    // states = rms_norm of [blocks last first, cur]; the norm is per row, so the blocks are normed once each and
+    // only cur here: the same values, and concat(stack, rms_norm(cur)) is the chain the CUDA depth mix fuses
+    ggml_tensor * states = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
+    if (!blocks.empty()) {
+        states = ggml_concat(ctx0, mix_stack(blocks), states, 1);
+    }
 
     ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
+    // the scores before the transposed copy of the states: where the second product is not fused (odd number of
+    // states), the fused chain can still end at the softmax
+    ggml_build_forward_expand(gf, scores);
 
-    return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+    // a permute rather than ggml_transpose (same view): the CUDA depth mix matches PERMUTE (1, 0, 2, 3)
+    return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, states, 1, 0, 2, 3)), scores);
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -218,6 +242,14 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
+
+    // the inputs first, then concat, state store, conv and residual in consecutive nodes, so the CUDA backend fuses
+    // the chain into one kernel (conv-chain.cu); otherwise the store goes in early and the conv only much later
+    ggml_build_forward_expand(gf, cur);
+    if (dynamic) {
+        ggml_build_forward_expand(gf, dynamic);
+    }
+    ggml_build_forward_expand(gf, x);
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
@@ -242,7 +274,10 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    ggml_tensor * res = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    ggml_build_forward_expand(gf, res);
+
+    return res;
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message

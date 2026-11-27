@@ -11,7 +11,7 @@
 
 #define DEPTH_MIX_BLOCK 1024
 #define DEPTH_MIX_MAX_N 32
-#define DEPTH_MIX_MAX_NQ 3
+#define DEPTH_MIX_MAX_NQ 4 // 4: the message mix of a looped layer (one query per controller)
 #define DEPTH_MIX_MAX_NCOLS 8192
 
 struct depth_mix_params {
@@ -288,7 +288,7 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
     //   (b) CONCAT (prev, normed, dim 1), [REPEAT,] MUL_MAT, SOFT_MAX, [PERMUTE, CONT, MUL_MAT]: the transposed rows are a
     //       copy of the plain ones made right before the product, in any order the graph puts these nodes
     ggml_tensor * first = cgraph->nodes[i];
-    const bool form_b = first->op == GGML_OP_CONCAT && ggml_get_op_params_i32(first, 0) == 1 &&
+    const bool form_b =first->op == GGML_OP_CONCAT && ggml_get_op_params_i32(first, 0) == 1 &&
         first->src[1]->op == GGML_OP_RMS_NORM;
     ggml_tensor * cat_t    = nullptr; // form (a): the transposed CONCAT; form (b): the CONT of the permuted rows
     ggml_tensor * perm     = nullptr; // form (b) only
@@ -400,9 +400,10 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
     if (warp_size != WARP_SIZE) {
         DEPTH_MIX_DECLINE("warp size");
     }
-    // decode-size mixes (up to 8 tokens) before Ada (cc < 8.9) keep the separate kernels: measured ~1% slower fused
-    // at batch-1 decode on A100 (cc 8.0), within noise on T4 (cc 7.5), while prefill gains everywhere (5-12%)
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_ADA_LOVELACE && T <= 8) {
+    // decode-size mixes (up to 8 tokens) on A100 (cc 8.0) keep the separate kernels: measured ~1% slower fused at
+    // batch-1 decode there, within noise on T4 (cc 7.5), while prefill gains everywhere (5-12%). A launch-bound
+    // consumer card (RTX 3060 Laptop, WDDM) gains in decode, so only cc 8.0 is left out
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_AMPERE && T <= 8) {
         DEPTH_MIX_DECLINE("decode-size mix before Ada");
     }
     auto takes_mmvf = [&](const ggml_tensor * mm) {
@@ -575,6 +576,7 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
         case 1: ggml_cuda_kernel_launch(depth_mix_f32<1>, launch_params, p); break;
         case 2: ggml_cuda_kernel_launch(depth_mix_f32<2>, launch_params, p); break;
         case 3: ggml_cuda_kernel_launch(depth_mix_f32<3>, launch_params, p); break;
+        case 4: ggml_cuda_kernel_launch(depth_mix_f32<4>, launch_params, p); break;
         default: GGML_ABORT("fatal error");
     }
 
