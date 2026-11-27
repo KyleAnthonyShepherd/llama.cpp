@@ -78,6 +78,10 @@ static bool can_reuse_attn_mask(
     // the current ubatch uses rows only when rows are enabled and it can split into streams
     const bool use_rows = n_kv_rows > 0 && n_slices > 0;
 
+    if (attn_mask.layout != UINT32_MAX && attn_mask.layout != mctx->get_layout_id()) {
+        return false;
+    }
+
     // the previous mask and the current ubatch must agree on the layout
     if (use_rows != (attn_mask.rows != nullptr)) {
         return false;
@@ -106,7 +110,8 @@ static llm_attn_mask build_attn_inp_attn_mask(
         const llama_cparams & cparams) {
     llm_attn_mask attn_mask;
 
-    attn_mask.n_kv = mctx->get_n_kv();
+    attn_mask.n_kv   = mctx->get_n_kv();
+    attn_mask.layout = mctx->get_layout_id();
 
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
 

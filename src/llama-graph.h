@@ -372,6 +372,9 @@ struct llm_attn_mask {
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
     uint32_t      n_kv = 0;
 
+    // llama_kv_cache::get_layout_id() at build time (UINT32_MAX: not tracked): the graph's K/V views are stale once it changes
+    uint32_t      layout = UINT32_MAX;
+
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
 };
