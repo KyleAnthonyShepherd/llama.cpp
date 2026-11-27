@@ -483,6 +483,10 @@ extern "C" {
 
         // [EXPERIMENTAL] expert fetch lane of the hot store: -1 auto, 0 off, N = at most N expert uploads per MoE visit
         int32_t  expert_fetch;
+
+        // the expert hot store also holds slots for the nextn (MTP) layers, whose MoE an MTP draft context runs
+        // (set when such a draft will run; off, those layers would only take VRAM)
+        bool     expert_hot_nextn;
     };
 
     struct llama_model_tensor_override {

@@ -120,3 +120,35 @@ on prose: the per-token cost dropped, but a 2-3 token verify still pays the CPU 
 3. Qwen: the MTP layer's experts on the CPU (~1 ms per step, ~4%).
 4. Smaller matvecs (k, v, rel) at 160-195 GB/s vs 230-260: ~1-2 ms per Inkling token.
 5. CPU split outside the matvec: ~1 ms + 1-3 ms of copies per Inkling token; no single item over 0.5 ms.
+
+## 6. Items 1-3 of section 5, done (2026-11-27)
+
+**Device launcher on by default** (`GGML_SCHED_DEVLAUNCH=0` turns it off; read in `ggml-backend.cpp` and
+`ggml-cuda.cu`). Backends without the hooks are unaffected. 3 rounds, launcher on vs off, same binary:
+Inkling code 21.9 vs 20.9 t/s (+5%), story 0.6 22.5 vs 21.0 (+7%); Qwen (Kyle's flags, hydra 4) 2000-token code
+46.8 vs 42.4 (+10%), story 42.3 vs 39.5 (+7%).
+
+**Inkling small-kernel chains fused** (graph changes in `src/models/inkling2.cpp`; the fused kernels were already in
+the tree from the unsloth ports, they just never matched our graph):
+- Short convs (k, v, post-attention, post-FFN): `convolve()` expands its inputs, the concat, the state store and
+  the conv in consecutive nodes. Before, the store went into the graph at once and the conv much later, so
+  `conv-chain.cu` declined every chain. Now one `conv_chain_f32` per conv (C 1024 / 2304, n_conv 4).
+- Depth mix (`mix()`): the blocks are normed once each (`mix_stack`, memoised per block and per block list) and
+  `states = concat(stack, rms_norm(cur))`, which equals `rms_norm(concat(blocks, cur))` row for row; a permute instead
+  of `ggml_transpose` (same view; `depth-mix.cu` matches PERMUTE); the scores go into the graph before the
+  transposed copy, so for an odd number of states (second product not fusable) the chain still fuses up to the
+  softmax. `depth-mix.cu`: decode-size mixes now fuse on every card but A100 (cc 8.0, where unsloth measured -1%;
+  T4 was within noise), and up to 4 queries (the loop's message mix).
+- Kernels per Inkling token ~5,700 -> ~4,870. PPL (`-cmoe -ehs 0 -ub 32 -c 512 --chunks 4`): old graph, new graph
+  without fusion, new graph fused, and fused with `GGML_CUDA_DEPTH_MIX_SHADOW=1` all 2.4738; the shadow check
+  compared 9,280 fused mixes bit for bit, 0 differ.
+- Speed, 3 rounds, fused vs old graph unfused: code 21.9 vs 20.0 t/s (+9.5%), story 0.6 22.5 vs 20.6 (+9%).
+
+**Qwen MTP layer in the hot store**: `llama_context_params::expert_hot_nextn` (set by common when the speculative
+types include draft-mtp) sizes the target's heat map and hot store for the trunk plus the nextn layers. The draft
+context's blk.40 MoE then finds its weights in the global tier table and runs hot / cold like the trunk; the draft
+adds its picks to the target's heat with `update()` (the target's per-token decay covers that layer too). A hot store
+rebuild bumps a global epoch, and every context drops its reusable graphs when it sees a new one (the draft's graphs
+now read the target's store). `LLAMA_EXPERT_HOT_NO_NEXTN=1` restores the old layout. Cost: +54 MiB of store
+(2,238 vs 2,184 MiB at 32 slots). Draft time per verify step 3.47 / 3.80 / 3.87 -> 3.22 / 3.17 / 3.26 ms (-0.5 ms,
+-13%), ~1% of a step: within the noise of the t/s A/B. The 4-head image triage that crashed on 2026-11-26 runs clean.

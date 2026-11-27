@@ -20,6 +20,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -756,10 +757,16 @@ llama_context::llama_context(
         llama_expert_tier_set_fetch(params.expert_fetch);
     }
 
+    // --spec-type draft-mtp: the nextn layers' experts get hot slots too; the draft context runs them through this
+    // context's store (the tier table is global) and counts their heat here
+    // LLAMA_EXPERT_HOT_NO_NEXTN=1: the trunk layers only (for A/B)
+    const bool hot_nextn = params.expert_hot_nextn && getenv("LLAMA_EXPERT_HOT_NO_NEXTN") == nullptr;
+    const int n_hot_layers = (int) hparams.n_layer() + (hot_nextn ? (int) hparams.n_layer_nextn : 0);
+
     if (hparams.n_expert > 0 && !cparams.warmup && expert_cache_ok &&
         (params.expert_heat_log_period != 0 || params.expert_hot_s != 0)) {
         expert_heatmap = std::make_unique<llama_expert_heatmap>(
-            hparams.n_layer(), hparams.n_expert,
+            n_hot_layers, hparams.n_expert,
             params.expert_heat_decay,
             params.expert_heat_log_period,
             params.expert_hot_s);
@@ -767,7 +774,7 @@ llama_context::llama_context(
 
     if (hparams.n_expert > 0 && !cparams.warmup && expert_cache_ok && params.expert_hot_s != 0) {
         // visits per token of each layer that holds expert weights: looped models run some layers several times
-        std::vector<int> layer_visits(hparams.n_layer(), 0);
+        std::vector<int> layer_visits(n_hot_layers, 0);
         for (size_t i = 0; i < model.layers.size(); ++i) {
             const ggml_tensor * gate_inp = model.layers[i].ffn_gate_inp;
             size_t j = i;
@@ -787,7 +794,7 @@ llama_context::llama_context(
         const bool pool_shared = params.expert_pool < 0 ? looped : params.expert_pool > 0;
         const int  sync_period = params.expert_sync > 0 ? params.expert_sync : params.expert_sync < 0 ? 0 : looped ? 8 : 50;
         expert_hotstore = std::make_unique<llama_expert_hotstore>(
-            &model, hparams.n_layer(), hparams.n_expert, hparams.n_expert_used_max(),
+            &model, n_hot_layers, hparams.n_expert, hparams.n_expert_used_max(),
             params.expert_hot_s, sync_period,
             params.expert_hyst, params.expert_dwell, pool_shared);
         expert_hotstore->layer_visits = layer_visits;
@@ -1814,7 +1821,13 @@ bool llama_context::shrink_expert_hotstore(size_t n_bytes) {
     return true;
 }
 
+// bumped whenever a hot store is rebuilt: a context whose graphs read another context's store (an MTP draft on its
+// target's) drops its reusable graphs when it sees a new value
+static std::atomic<uint32_t> g_expert_hotstore_epoch{0};
+
 void llama_context::expert_hotstore_resized() {
+    g_expert_hotstore_epoch++;
+    hotstore_epoch_seen = g_expert_hotstore_epoch.load();
     for (auto & res : gf_res_prev) {
         if (res) {
             res->reset();
@@ -2839,6 +2852,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (hotstore_epoch_seen != g_expert_hotstore_epoch.load()) {
+        hotstore_epoch_seen = g_expert_hotstore_epoch.load();
+        for (auto & r : gf_res_prev) {
+            if (r) {
+                r->reset();
+            }
+        }
+        gf_res_prev_active = nullptr;
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2932,6 +2955,27 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (expert_hotstore) {
             expert_cold_distinct = expert_hotstore->count_cold(expert_heat_held);
             expert_cold_n_tokens = (int32_t) expert_heat_held.n_tokens;
+        }
+    }
+
+    // an MTP draft context runs the nextn layers on its target's hot store: their picks count in the target's heat,
+    // which decays them with every target batch (no decay here)
+    if (!expert_heatmap && ctx_sibling && ctx_sibling->expert_heatmap && ctx_sibling->expert_hotstore &&
+            !res->moe_sel_experts.empty() && expert_heat_batch) {
+        auto * hm = ctx_sibling->expert_heatmap.get();
+        bool any = false;
+        for (const auto & [il, t] : res->moe_sel_experts) {
+            any = any || (il >= (int) model.hparams.n_layer() && il < hm->n_layers);
+        }
+        if (any) {
+            synchronize();
+            llama_expert_sel sel;
+            llama_expert_read_sel(res->moe_sel_experts, sel);
+            for (const auto & [il, ids] : sel.layers) {
+                if (il >= (int) model.hparams.n_layer() && il < hm->n_layers) {
+                    hm->update(il, ids.data(), sel.n_expert_used, (int) sel.n_tokens);
+                }
+            }
         }
     }
     // PROBE LLAMA_EXPERT_X_DUMP=<file>: router inputs and picks of every MoE visit.
@@ -5880,6 +5924,7 @@ llama_context_params llama_context_default_params() {
         /*.n_ubatch_gen                =*/ 0,
         /*.n_seq_alloc                 =*/ 0,
         /*.expert_fetch                =*/ 0,
+        /*.expert_hot_nextn            =*/ false,
     };
 
     return result;

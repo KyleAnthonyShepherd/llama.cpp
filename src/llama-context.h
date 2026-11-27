@@ -95,6 +95,7 @@ struct llama_context {
 
     // the hot store was rebuilt: a reused graph would still read its old tensors
     void expert_hotstore_resized();
+    uint32_t hotstore_epoch_seen = 0; // see g_expert_hotstore_epoch
 
     size_t compute_growth_bytes();
 
