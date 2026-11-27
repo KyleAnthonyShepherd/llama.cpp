@@ -1,16 +1,34 @@
 # llama.cpp
 
 > [!WARNING]
-> **This is Kyle Shepherd's personal fork** ([KyleAnthonyShepherd/llama.cpp](https://github.com/KyleAnthonyShepherd/llama.cpp)), branch `Ternary`. It is tuned for one laptop (RTX 3060 6 GB, i9-11900H, 64 GB RAM) and a home server, running Qwen3.6 35B-A3B / 27B and Ternary Bonsai 27B. It is not meant for upstream as a whole. Most features below are off unless their flag is given.
+> **This is Kyle Shepherd's personal fork** ([KyleAnthonyShepherd/llama.cpp](https://github.com/KyleAnthonyShepherd/llama.cpp)). This README describes branch `inkling2-mini`, which holds `master` (with `Ternary`) plus the Inkling 2 Mini port and the later work listed below. It is tuned for one laptop (RTX 3060 Laptop 6 GB on PCIe 4.0 x8, i9-11900H, 64 GB DDR4, Windows) and a home server (GTX 1660 Ti 6 GB, Ubuntu). The models it is tuned for: Qwen3.6-35B-A3B (daily driver), Inkling 2 Mini, Qwen3.5-4B, LFM3-VL and Ternary Bonsai 27B. It is not meant for upstream as a whole. Most features below are off unless their flag is given.
 
 ## How this branch differs from upstream
 
 Layers, oldest first:
 
-1. **Upstream** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) `master` as of 2026-09-17 (`972d2313b`), merged in through this fork's `master`.
-2. **PrismML** [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) branch `prism` (prism-v7): the low-bit formats Q1_0, PQ2_0 and PTQ1_0 with CPU, CUDA, HIP and Metal kernels, the Hadamard weight fold, K-cache mean centering (`--kv-mean-center`), dspark drafter fixes, and their release CI. Their own notes are in the box below.
-3. **Expert cache** from Miltos22's upstream PR [#26563](https://github.com/ggml-org/llama.cpp/pull/26563): keeps the hottest MoE experts in VRAM (`-ehs N` / `--expert-hot-s`, `-ehs -1` fits it automatically, `--ecf`, `--expert-dwell`, `--expert-hyst`, `--expert-heat-decay`, `--expert-heat-defer`, `--expert-heat-log-period`).
-4. **This branch's own work**, listed next.
+1. **Upstream** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) `master` as of 2026-11-06 (`18ab62a8e`), merged in by the November sync (`PLAN-upstream-sync-2026-11.md`).
+2. **PrismML** [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) branch `prism` (prism-v7): the low-bit formats Q1_0, PQ2_0 and PTQ1_0 with CPU, CUDA, HIP and Metal kernels, the Hadamard weight fold, K-cache mean centering (`--kv-mean-center`, `tools/kv-mean-center`), dspark drafter fixes, and their release CI. Their own notes are in the box below.
+3. **Expert cache** from Miltos22's upstream PR [#26563](https://github.com/ggml-org/llama.cpp/pull/26563): keeps the hottest MoE experts in VRAM (`-ehs N` / `--expert-hot-s`, `-ehs -1` fits it automatically). This fork grew it into the "hot store" described below.
+4. **This fork's own work**, listed next. The `PLAN-*.md` files at the root hold the design, the measurements and the decisions behind each change; the table rows name the plan to read.
+
+### MoE models with the experts in RAM (the hot store)
+
+The routed experts stay in host memory (mmap). The hottest ones live in VRAM slots, and the rest run on the CPU. Each MoE layer visit is a GPU split (attention, router, hot experts) and a CPU split (cold experts); the two results are added once per visit.
+
+| What | Flags | Notes |
+|---|---|---|
+| hot store size, fitted to free VRAM with `-ehs -1` | `-ehs N`, `--ecf`, `-fitt MiB` | |
+| how fast the heat forgets, and how often the slots re-sync | `--expert-heat-decay`, `--expert-sync N`, `--expert-hyst`, `--expert-dwell`, `--expert-heat-defer`, `--expert-heat-log-period` | Inkling: decay 0.98. Swaps run on a background thread |
+| slots pooled across layers by visits per token (looped models get more for their repeated layers) | `--expert-pool auto\|layer\|shared` | `PLAN-inkling2-mini.md` 13, `PLAN-expert-shared-pool.md` |
+| tier path: batches up to N tokens use the hot slots; larger ones upload whole expert tensors (op offload) | `--expert-tier-max-tokens N`, `--op-offload-min-batch N` (128 with the hot store) | `PLAN-ngram-mod-expert-cache.md`, `PLAN-qwen36-35b-moe.md` |
+| prompt prefill: upload the next split's host experts one split ahead on a second stream; compute buffers sized for a small generation ubatch, grown for large batches | `-epf N`, `-ubg N` | 35B prompts ~1000 tok/s (was ~630 at `-ub 2048`); prefill is PCIe-bound here |
+| **fetch lane**: for tier batches of 16+ tokens, the cold experts that cost the CPU more than the PCIe link are uploaded into hot slots (worker thread, own stream) and run on the GPU while the CPU computes the rest; rates fitted online; the hot set is put back when decode starts. Works from mmap | `--expert-fetch off\|auto\|N` (default off) | Qwen prompts of 44-250 tokens 1.3-1.9x, Inkling up to ~150 tokens 1.16-1.26x, decode within noise. `PLAN-fetch-lane.md`, `PLAN-open-threads-t1.md` |
+| fewer host syncs per decode step: split inputs copied async on the device stream, one event per split, overlap of the GPU tail with the CPU split; small reads (heat, ids) gathered by one kernel; small downloads written by a kernel; per-split host work skipped when a graph is only replayed | | Inkling decode +3%, the download kernel +3% more on both models; `PLAN-host-overhead.md`, `PLAN-open-threads-t2.md` |
+| **device launcher**: the GPU launches a head graph itself (device graph launch, tail launch) behind a wait on a host flag, so no host launch call sits between a CPU split and the next head | env `GGML_SCHED_DEVLAUNCH=1` (default off) | Qwen +6-10%, Inkling +3-5% decode; needs `-rdc` for one small file (`ggml-cuda/devlaunch`). `PLAN-open-threads-t2.md` 7 |
+| CPU cold-expert op (`GGML_OP_MUL_MAT_ID_COLD`), NVFP4 kernel that decodes a weight row once for two tokens (AVX-512 VBMI + VNNI path, AVX2 otherwise), fused CPU SiTU, host pages prefaulted at load | | AVX-512 kernel: Inkling decode +8-10%, the cold op is now memory-bound. `PLAN-nvfp4-cpu-kernel.md` |
+
+Experiments measured and dropped (reports kept): L3 prefetch of the next layer's experts (`PLAN-l3-prefetch.md`), a host-flag doorbell / pre-queue (`PLAN-host-overhead.md` 7), one graph per token with spin nodes (WDDM stalls, `PLAN-open-threads-t2.md` 4), an L2 prefetch from SMT siblings and pinning the cold-op threads (`PLAN-open-threads-t3.md`), a zero-copy GPU share of the cold experts and fetch-and-keep across Inkling's loop passes (`PLAN-microbatch.md` notes). Open work: `PLAN-open-threads.md`, `PLAN-microbatch.md`.
 
 ### Context and KV cache
 
@@ -20,18 +38,28 @@ Layers, oldest first:
 | a per-request context budget, so an agent keeps room to wrap up | `--ctx-limit N`, request field `n_ctx_limit` | stop type `ctx_limit` |
 | KV of the first N layers in host memory | `--kv-cpu-layers N` | `PLAN-kv-host-streaming.md` |
 | KV layers spill to host memory when growth does not fit in VRAM, and come back when idle | `--kv-spill-margin` | placement uses real free VRAM, not the WDDM budget |
+| SWA cache sized for the current ubatch and for the sequences that hold state (not window x every sequence id) | | `PLAN-inkling2-mini.md` 13, 17 |
 | CPU flash attention decode for quantized KV, grouped by query head, AVX-512 VNNI for q8_0 | | |
 | RAM slot store: named slot states in RAM, next to the disk ones | `--slot-ram-limit N`, `/slots` with `"store": "ram"` | used by the web UI's hats |
 | prompt cache matches by text where the tokens differ | | a model can sample an unusual token split of a text (`.` + `\n\n` for `.\n\n`); the next request tokenizes it the usual way and missed the cache from there, a full re-prefill on hybrid models. The server now takes the cached tokens where the text is the same. Upstream issue [#11970](https://github.com/ggml-org/llama.cpp/issues/11970), unmerged PR [#12067](https://github.com/ggml-org/llama.cpp/pull/12067) |
 
-### Speculative decoding and MoE
+### Speculative decoding
 
 | What | Flags | Notes |
 |---|---|---|
 | draft width that follows the cost of cold experts | `--spec-adaptive-width` | `PLAN-adaptive-draft-width.md` |
-| expert cache under speculative decoding: tiered path for small batches, draft-aware heatmap, shrinks when the KV cache grows | `--expert-tier-max-tokens` | `PLAN-qwen36-35b-moe.md`, `PLAN-ngram-mod-expert-cache.md` |
-| op offload threshold that small host weights do not drive | `--op-offload-min-batch` | |
-| MTP draft state kept in step across image and audio chunks | | |
+| MTP drafts on a trimmed vocabulary (port of upstream [#30380](https://github.com/ggml-org/llama.cpp/pull/30380)) | `--spec-draft-vocab-dynamic N`, `--spec-draft-vocab-rank N` | `PLAN-qwen35-4b.md` |
+| MTP draft chain on the device (no host round trip per draft token) | `--spec-draft-chain` | |
+| draft context ubatch | `--spec-draft-ubatch N` | |
+| DSpark block drafter (upstream #32016 / #32218) with a cap on drafter draws, and an adaptive pause | `--spec-draft-adapt F` (off: it loses here) | `PLAN-inkling2-mini.md` 12-13 |
+| MMVQ vs MMQ per type and column count on sm_86 (the laptop's 3060 runs MMVQ ALU-bound at 3+ columns under its power cap) | env `GGML_CUDA_MMVQ_MAX_COLS` | `PLAN-qwen35-4b.md` 5 |
+| MTP draft state kept in step across image and audio chunks, and across KV growth | | |
+
+### Hydra heads (parallel continuations of one request)
+
+| What | Flags | Notes |
+|---|---|---|
+| one shared root, N tails decoded together as one batch; heads part at near ties, each head can reflect; the web UI shows them as a group | `--hydra-heads N` (needs a unified KV cache, which it turns on) | `PLAN-hydra.md`, `PLAN-hydra-phase2.md`, `PLAN-parallel-pages.md` |
 
 ### Images (mmproj)
 
@@ -39,6 +67,7 @@ Layers, oldest first:
 |---|---|---|
 | encoder weights in host memory, compute buffers only while encoding | `--mmproj-weights-host`, `--mmproj-compute-lazy` | `PLAN-mmproj-lazy-vram.md` |
 | an image encode borrows the KV cache's VRAM and gives it back; fails the request, not the server, when it does not fit | `--mmproj-vram-reserve`, `--mmproj-cpu-fallback` | `PLAN-adaptive-mmproj.md` |
+| a run of images encoded in one go and decoded with the text between them as one batch | `--mtmd-pack` | page images ~2x, thumbnails ~3.9x; `PLAN-image-prefill.md` |
 
 ### Sampling and loops
 
@@ -46,27 +75,34 @@ Layers, oldest first:
 |---|---|---|
 | repetition penalties and DRY that skip the prompt, and pause inside tool calls | `--rep-skip-prompt`, `--rep-skip-tool-calls` | |
 | stop when the output is one sequence repeated | `--repetition-stop N` | stop type `repetition` |
-| **loop guard**: watches thinking and answer for a reply that goes in circles (word novelty: 6% or fewer of the last 300 words are new, after 600 words; exact lines: a line of 12+ tokens written 5 times), then closes it, adds a system note and opens a new reply. `reflect` mode lets the model judge the loop first, on a copy of its context parked in RAM | `--loop-guard off\|log\|note\|reflect`, `--loop-guard-trace DIR`, request fields `loop_guard*` | needs a chat template that renders a late system message: `models/templates/Qwen3.6-35B-A3B-unsloth-loop-guard.jinja` for unsloth's Qwen3.6-35B-A3B-MTP and Qwen3.5 GGUFs (tested on the 4B and 0.8B), `Qwen3.6-35B-A3B-heretic-loop-guard.jinja` for llmfan46's heretic one. Clients get `loop_guard` events in the stream. `PLAN-loop-guard.md` |
+| **loop guard**: watches thinking and answer for a reply that goes in circles (word novelty: 6% or fewer of the last 300 words are new, after 600 words; exact lines: a line of 12+ tokens written 5 times), then closes it, adds a system note and opens a new reply. `reflect` mode lets the model judge the loop first, on a copy of its context parked in RAM. Safe with JSON-schema replies | `--loop-guard off\|log\|note\|reflect`, `--loop-guard-trace DIR`, request fields `loop_guard*` | needs a chat template that renders a late system message: `models/templates/*-loop-guard.jinja` (unsloth and heretic Qwen3.6-35B-A3B, Qwen3.5, LFM3-VL). Clients get `loop_guard` events in the stream. `PLAN-loop-guard.md`, `PLAN-loop-guard-json-schema.md` |
+| a thinking switch for templates that ignore `enable_thinking` (Inkling 2): budget-0 ban of the start tag plus a parser grammar | `enable_thinking: false`, `reasoning_effort: "none"`, `--reasoning off` | `PLAN-inkling2-mini.md` 17 |
+
+### Models this fork adds or extends
+
+- **Inkling 2 Mini** (Thinking Machines, archs `inkling2` / `inkling2_loop`, vision `inkling2v`): looped middle layers, banded SWA attention with a gathered relative bias (`fattn-banded`, `fattn-rel`), unsloth's CUDA fusions (short-conv chain, depth mix, SiTU, clip rows, tanh-mul-add), the GPT-4o pre-tokenizer as a hand-written splitter (MSVC's `std::regex` ran out of stack), jinja `tojson(sort_keys=true)`, and a thinking-off template `models/templates/Inkling-2-Mini.jinja`. ~18 t/s decode with the experts in RAM. `PLAN-inkling2-mini.md`.
+- **LFM3-VL**: the fork's graph-expand and `ssm_conv` (k = 7) gaps fixed; templates `LFM3*.jinja`.
+- **Qwen3.5-4B / Qwen3.6-27B / Qwen3.6-35B-A3B**: tuning plans `PLAN-qwen35-4b*.md`, `PLAN-qwen36-27b.md`, `PLAN-qwen36-35b-moe.md`.
+- **Ternary Bonsai 27B**: `examples/ternary-repack` (lossless PTQ1_0 to Q4_0 or PQ2_0 for the blocks that run on the CPU), faster PTQ1_0 mat-vec on NVIDIA, AVX-512 PQ2_0 dot, multi-threaded CONCAT and GET_ROWS. `PLAN-ternary-bonsai-27b.md`.
 
 ### Web UI (`tools/ui`)
 
 - thinking and response prefill, per turn and as a default
 - office files (docx, pptx, ...) attached through a server tool, missing-font warning, download of the saved file
 - hats: a chat can wear a saved prompt cache (system prompt, tools and documents) restored from the RAM slot store
+- hydra: start a hydra request and read its heads as a group
 - loop guard: holds the split reply and the system note as separate messages, shows the reflection
-
-### Ternary Bonsai
-
-- `examples/ternary-repack`: lossless PTQ1_0 to Q4_0 or PQ2_0 for the blocks that run on the CPU
-- faster PTQ1_0 mat-vec on NVIDIA, AVX-512 PQ2_0 dot, multi-threaded CONCAT and GET_ROWS
-- `PLAN-ternary-bonsai-27b.md`
 
 ### Other
 
 - Windows shared builds export all llama symbols
-- the `PLAN-*.md` files at the root record the design, measurements and decisions behind each change
+- `examples/rs-rollback`: recurrent-state rollback checks for hybrid models
 
-Builds here use `build-cuda` (MSVC, CUDA, `-DGGML_NATIVE=OFF` with AVX-512 VNNI on). The web UI is built from source only when Node 22 is on `PATH`; otherwise CMake embeds upstream's prebuilt UI and the fork's UI changes are missing.
+### Building and working on this fork
+
+- Builds here use `build-cuda` (MSVC, CUDA, sm_86 on the laptop, `-DGGML_NATIVE=OFF` with AVX2 / FMA / F16C / AVX-512 / AVX-512 VNNI / VBMI on: MSVC's native detection does not turn VNNI on). The home server builds for sm_75 with `GGML_CUDA_NO_MMA`.
+- The web UI is built from source only when Node 22 is on `PATH`; otherwise CMake embeds upstream's prebuilt UI and the fork's UI changes are missing.
+- For agents: read `AGENTS.md` first (ASCII only, short plain comments, no commits or pushes without Kyle's OK for each one). Work in a git worktree, not in `I:\Kyle_Shepherd\opt-llama` (Kyle's server runs from its `build-cuda`). Tools and benchmark scripts live in `I:\Kyle_Shepherd\toolbag`, not in this repo. On the shared laptop, hold `toolbag/bench/inkling2/with_gpu_lock.sh` for every build and GPU run, and A/B in one process (`ab_inproc.sh`): per-process runs swing too much under the power limit.
 
 ---
 
