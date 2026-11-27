@@ -3245,6 +3245,13 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     }
 
     const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+
+    // the Gemma 4 assistant has no nextn tensors, but it only runs as an MTP head (it reads the target's hidden state)
+    if (arch == "gemma4-assistant") {
+        SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n", common_speculative_type_to_str(COMMON_SPECULATIVE_TYPE_DRAFT_MTP).c_str());
+        return { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    }
+
     if (arch != "dflash") {
         const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
 
