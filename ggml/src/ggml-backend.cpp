@@ -2734,10 +2734,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         return splits[s].ov_cache;
     };
 
-    // GGML_SCHED_DEVLAUNCH=1: in a chain GPU split t-2 -> CPU split t-1 -> GPU split t, the head of t is queued with the
-    // tail of t-2 behind a wait on a host flag, with the copies of its inputs; the host sets the flag after split t-1
-    // and the GPU launches the head itself, so no host launch call sits between the CPU split and the head
-    static const bool dl_env = getenv("GGML_SCHED_DEVLAUNCH") != NULL;
+    // device launcher (default on, GGML_SCHED_DEVLAUNCH=0 turns it off): in a chain GPU split t-2 -> CPU split t-1 ->
+    // GPU split t, the head of t is queued with the tail of t-2 behind a wait on a host flag, with the copies of its
+    // inputs; the host sets the flag after split t-1 and the GPU launches the head itself, so no host launch call sits
+    // between the CPU split and the head
+    static const bool dl_env = [] {
+        const char * e = getenv("GGML_SCHED_DEVLAUNCH");
+        return e == NULL || atoi(e) != 0;
+    }();
     const bool dl_on = dl_env && !probe && !sched->callback_eval && sched->n_copies == 1 && !ggml_backend_sched_sync_copy();
     std::vector<uint8_t> dl_split(dl_on ? sched->n_splits : 0, 0); // 1: queued, 2: flag set
     // a queued head must not wait for its flag forever, also when this function returns early

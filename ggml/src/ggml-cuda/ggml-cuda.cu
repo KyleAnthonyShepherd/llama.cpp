@@ -3334,12 +3334,16 @@ static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
            t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
 }
 
-// GGML_SCHED_DEVLAUNCH=1: the scheduler lets the GPU launch the head graph of the next GPU split (devlaunch.cuh)
+// the scheduler lets the GPU launch the head graph of the next GPU split (devlaunch.cuh); default on,
+// GGML_SCHED_DEVLAUNCH=0 turns it off
 static bool ggml_cuda_devlaunch_enabled(void) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     return false;
 #else
-    static const bool on = getenv("GGML_SCHED_DEVLAUNCH") != nullptr;
+    static const bool on = [] {
+        const char * e = getenv("GGML_SCHED_DEVLAUNCH");
+        return e == nullptr || atoi(e) != 0;
+    }();
     return on;
 #endif
 }
