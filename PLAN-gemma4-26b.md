@@ -84,4 +84,43 @@ Result vs Kyle's Qwen flags on Gemma without MTP: code 49-52 -> 66-77 t/s, story
 3. CPU cold op on Q4_0 uses the stock AVX2/VNNI vec_dot. Inkling's AVX-512 NVFP4 kernel made its cold op memory-bound; a Q4_0 x2 / AVX-512 kernel might do the same here. Profile the CPU split first (toolbag/tests/followups/probes.patch).
 4. Home server (GTX 1660 Ti 6 GB, no FA MMA on Turing for head 512?) not tried: check FA head 512 on sm_75 and `-ubg` there.
 5. Upstream items not taken: #32342 (multi-seq Gemma 4 prefill, only for hydra / -np > 1), #31915 (Gemma 4 parser refactor), b94959a64 (CUDA duplicate expert ids), a8fad21e9 (MTP hidden state on device; the fork has its own chain).
-6. The fork fixes in section 3 are not in Kyle's main build-cuda: there, use `--spec-type draft-mtp` and keep prompts under `-c` with the drafter, or merge branch gemma4.
+6. Done 2026-11-27: branch gemma4 merged into master (bd93af1c7), main build-cuda rebuilt.
+7. Gemma with thinking on at budget 1500 scores below thinking off on geoui (section 6): try no budget or 3000, or `THINK_GUIDE` (run35.py --guide 1).
+
+## 6. geocrawler transcription (2026-11-27)
+
+geoui's transcription request through its own client (`toolbag/tests/hydra/run35.py`, 3 example pages + the page, 7 template pages, seeds 1 and 2), Gemma launcher `toolbag/tests/hydra/srvgem.sh` (section 4 line + mmproj F16, port 8097). Data `toolbag/tests/hydra/data/phase2/q35/gem3_b1500` and `gem3_off`.
+
+| setting | boring logs | lab sheets | all | s/page |
+|---|---|---|---|---|
+| Qwen 35B, thinking on, budget 1500 | 98.0% | 98.5% | 98.2% | 94 |
+| Qwen 35B, thinking off | 94.5% | - | 94.5% | 43 |
+| Inkling, thinking on, budget 1500 (page 04 skipped as an example page) | 97.0% | 97.5% | 97.2% | 225 |
+| Inkling, thinking off | 85.2% | 86.0% | 85.6% | 137 |
+| Gemma 4, thinking on, budget 1500 | 84.4% | 90.0% | 86.8% | 63 |
+| Gemma 4, thinking off | 94.8% | 88.5% | 92.1% | 36 |
+
+Inkling and the 35B rows are the runs from PLAN-inkling2-mini.md section 14/17 (older builds; Inkling is ~1.3x faster now, Qwen ~1.2x). Gemma: 4-image prompt ~8.1k tokens at ~330 t/s (~25 s), then ~57 t/s generation at ~90% draft acceptance (JSON drafts well). Thinking off is Gemma's best mode here: the 35B's thinking-off accuracy on boring logs at 0.8x its time; lab sheets 77-100% (01 misses 5 cells on one seed, 03 invents 3 cells on both seeds). Thinking on fills the 1500-token budget (~3.8k chars) and loses cells on 01/04 boring and 02 sieve.
+
+Two fork bugs on the way (uncommitted at writing):
+- `clip_graph::build_attn`, head-72 pad (19aa6cff7): the view back to 72 columns was 3D, so a batch of 2 images kept only the first and the residual add in `build_vit` aborted (`ggml_can_repeat`). Gemma 4's vision tower is head 72 (1152 / 16); two pages that resize to the same input size are batched. View is 4D now.
+- `clip_graph_gemma4v` pooler (same as upstream): it transposed the flat `[n_embd, n_patches*B]` output, so with B > 1 the batch index landed inside the patch grid and image 2's embeddings were garbage. Reshaped to `[n_embd, n_patches, B]` before the transpose. Check: batched vs single encode of the same two pages, cosine 0.9996 / 0.9999 (batch-shape rounding).
+- `mtmd_image_tokens::can_batch_with` also wants equal preprocessed pixel sizes (a pooling encoder gives one token grid for several sizes, one graph serves one size).
+
+## 7. Why Inkling 2 Mini runs at half the speed (2026-11-27)
+
+The three models are about the same size on disk (14-20 GiB) but not per token. Inkling is a looped model: blocks 6-17 run 3 times (`loop.start 6`, `loop.end 18`, `loop.count 3`), so a token makes 48 layer passes, and its experts are wider (2304 x 1152, NVFP4 4.5 MB; blocks 20-23 Q8_0 8.5 MB). The weight sharing saves disk and RAM, not bandwidth.
+
+| per decoded token | Qwen3.6 35B | Gemma 4 26B | Inkling 2 Mini |
+|---|---|---|---|
+| layer passes | 40 | 30 | 48 |
+| expert bytes touched | 0.57 GB | 0.80 GB | 1.85 GB |
+| hot store hit | ~60% | ~75% | ~60-70% |
+| cold expert bytes (CPU, from RAM) | 0.22 GB | 0.20 GB | 0.74 GB |
+| GPU kernels | ~17 ms (MTP step) | ~12 ms | ~26 ms, ~5,700 kernels |
+| speculative decoding | MTP head | MTP drafter | none that pays |
+| decode now | ~43 t/s | ~75 t/s (code) | ~22 t/s |
+
+On a 6 GB card most experts live in RAM, and the CPU reads the cold ones at the shared ~40 GB/s DRAM limit: Inkling's 0.74 GB is ~3.5x the others' cold bytes, so its CPU part is ~25 ms per token against ~7 ms. The GPU part is also ~2x longer (48 passes of attention + dense + tiny kernels, 97 graph launches at ~64 us). The loop passes pick different experts (40-48% of picks repeat, only ~13% of the cold bytes), so the hot store cannot turn the reuse into hits. Qwen and Gemma also have a working MTP head (+1.4-1.5x on code); for Inkling a 2-token verify roughly doubles the cold CPU work, which is why DSpark does not pay. Prefill has the same shape: each ubatch uploads ~27.5 GiB of experts (loop layers 3x) vs ~15 GiB for Qwen.
+
+Levers that follow: fewer cold bytes per token (an NVFP4 or Q4 quant of blocks 20-23 saves ~0.13 GB/token; a hot store that weights the looped layers 3x already exists), fewer small kernels per pass (fusion, the device launcher), and anything that makes a 2-token verify cheaper on the CPU before speculation can help.
