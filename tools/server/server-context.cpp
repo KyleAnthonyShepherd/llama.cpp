@@ -618,6 +618,9 @@ struct server_slot_guard {
     int32_t     n_wait       = 0;
     std::string note;
 
+    // the pending note comes from the client (interject control), not from the monitor. See PLAN-gpu-lease.md
+    bool interject = false;
+
     bool    stop    = false; // out of interventions, end the request
     int32_t n_notes = 0;     // notes added to this request
 
@@ -673,6 +676,7 @@ struct server_slot_guard {
         trip_pending = false;
         n_wait       = 0;
         note.clear();
+        interject = false;
         stop    = false;
         n_notes = 0;
         hop     = false;
@@ -870,12 +874,25 @@ struct server_slot {
 
     server_slot_guard guard;
 
+    // generation control, see PLAN-gpu-lease.md. A paused slot keeps its state and its stream, and is not scheduled
+    bool pause_pending   = false; // pause at the next point where no draft is in flight
+    bool paused          = false; // by the client
+    bool paused_by_lease = false; // by a GPU lease, the client's own pause is kept apart
+
+    bool is_paused() const {
+        return paused || paused_by_lease;
+    }
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
 
         guard.reset();
+
+        pause_pending   = false;
+        paused          = false;
+        paused_by_lease = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1370,7 +1387,7 @@ struct ubatch_step_aside {
     bool tgt_released = false;
     bool dft_released = false;
 
-    ubatch_step_aside(const server_slot & slot) : tgt(slot.ctx_tgt), dft(slot.ctx_dft != slot.ctx_tgt ? slot.ctx_dft : nullptr) {}
+    ubatch_step_aside(llama_context * ctx_tgt, llama_context * ctx_dft) : tgt(ctx_tgt), dft(ctx_dft != ctx_tgt ? ctx_dft : nullptr) {}
 
     // when fewer than n_bytes are free
     void release(size_t n_bytes) {
@@ -1391,6 +1408,55 @@ struct ubatch_step_aside {
     }
 
     bool released() const { return tgt_released || dft_released; }
+};
+
+// The tenants of the device that step aside for something this process does not track (an image encode, a GPU
+// lease) and come back after it. In this order: the large ubatch's buffers, the expert hot store (back in a fraction
+// of a second), the KV cache (a long one takes seconds). Back in the reverse order. See PLAN-mmproj-lazy-vram.md 7.4
+struct vram_step_aside {
+    llama_context * ctx;
+    ubatch_step_aside ubatch;
+
+    int  n_hot_room = -1; // hot store slots after the room was made, -1 = not asked
+    bool kv_spilled = false;
+    bool kv_back    = false;
+    int  n_hot      = -1; // hot store slots after the restore
+
+    vram_step_aside(llama_context * ctx_tgt, llama_context * ctx_dft) : ctx(ctx_tgt), ubatch(ctx_tgt, ctx_dft) {}
+
+    // room: free bytes the device must have, 0 = nothing to do. The large ubatch steps aside only when fewer than
+    // ubatch_room are free
+    void release(size_t room, size_t ubatch_room) {
+        if (room == 0) {
+            return;
+        }
+        ubatch.release(ubatch_room);
+        // the hot store is asked every time, because it also counts on the driver's budget and that can be used up
+        // while the device still reports free memory
+        n_hot_room = llama_expert_hotstore_free_bytes(ctx, room);
+        kv_spilled = llama_kv_spill(ctx, room);
+    }
+
+    void restore() {
+        kv_back = kv_spilled && llama_kv_unspill(ctx, true);
+        ubatch.restore();
+        n_hot   = n_hot_room >= 0 ? llama_expert_hotstore_refit(ctx) : -1;
+    }
+
+    // for a log line
+    std::string moved() const {
+        std::string s;
+        if (ubatch.released()) {
+            s += ", large ubatch released and back";
+        }
+        if (kv_spilled) {
+            s += kv_back ? ", KV cache moved out and back" : ", KV cache moved out and NOT back";
+        }
+        if (n_hot != n_hot_room) {
+            s += ", hot store refit";
+        }
+        return s;
+    }
 };
 
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
@@ -1434,15 +1500,8 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     // vram_keep stays free during the encode, as it does when the KV cache grows
     const size_t room = need + vram_keep;
 
-    // the large ubatch's buffers go first, see ubatch_step_aside
-    ubatch_step_aside ubatch(slot);
-    ubatch.release(need > 0 ? room : 0);
-
-    // then the hot store: its slots are back in a fraction of a second, a long KV cache takes seconds.
-    // It is asked every time, because it also counts on the driver's budget and that can be used up
-    // while the device still reports free memory
-    const int  n_hot_room = need > 0 ? llama_expert_hotstore_free_bytes(slot.ctx_tgt, room) : -1;
-    const bool kv_spilled = need > 0 && llama_kv_spill(slot.ctx_tgt, room);
+    vram_step_aside aside(slot.ctx_tgt, slot.ctx_dft);
+    aside.release(need > 0 ? room : 0, room);
 
     const size_t vram_free = need > 0 ? llama_vram_free(slot.ctx_tgt) : 0;
 
@@ -1452,17 +1511,13 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     const size_t used = mtmd_batch_encode_vram_used(mbatch.get(), &on_cpu);
 
     const int64_t t_restore = ggml_time_us();
-    const bool kv_back = kv_spilled && llama_kv_unspill(slot.ctx_tgt, true);
-    ubatch.restore();
-    const int  n_hot   = n_hot_room >= 0 ? llama_expert_hotstore_refit(slot.ctx_tgt) : -1;
+    aside.restore();
 
     if (need > 0) {
-        SLT_INF(slot, "media encode took %zu MiB of VRAM, %zu MiB asked for, free %zu -> %zu MiB%s%s%s%s, room %.1f ms, encode %.1f ms, restore %.1f ms\n",
+        SLT_INF(slot, "media encode took %zu MiB of VRAM, %zu MiB asked for, free %zu -> %zu MiB%s%s, room %.1f ms, encode %.1f ms, restore %.1f ms\n",
                 used / (1024*1024), need / (1024*1024), vram_free_0 / (1024*1024), vram_free / (1024*1024),
                 on_cpu ? ", on the CPU" : "",
-                ubatch.released() ? ", large ubatch released and back" : "",
-                !kv_spilled ? "" : kv_back ? ", KV cache moved out and back" : ", KV cache moved out and NOT back",
-                n_hot == n_hot_room ? "" : ", hot store refit",
+                aside.moved().c_str(),
                 (t_encode - t_room) / 1000.0, (t_restore - t_encode) / 1000.0, (ggml_time_us() - t_restore) / 1000.0);
     }
 
@@ -1672,11 +1727,8 @@ static int process_mtmd_run(const server_slot & slot, size_t idx, size_t idx_end
     const size_t room = need + w_bytes + vram_keep;
 
     // the large ubatch steps aside when the encode itself is short of room; the weights alone do not ask for it
-    ubatch_step_aside ubatch(slot);
-    ubatch.release(need > 0 ? need + vram_keep : 0);
-
-    const int  n_hot_room = need > 0 ? llama_expert_hotstore_free_bytes(slot.ctx_tgt, room) : -1;
-    const bool kv_spilled = need > 0 && llama_kv_spill(slot.ctx_tgt, room);
+    vram_step_aside aside(slot.ctx_tgt, slot.ctx_dft);
+    aside.release(need > 0 ? room : 0, need + vram_keep);
 
     const int64_t t_encode = ggml_time_us();
     // a copy that does not fit pages on Windows, and can push the encode itself to the CPU
@@ -1699,9 +1751,7 @@ static int process_mtmd_run(const server_slot & slot, size_t idx, size_t idx_end
     }
 
     const int64_t t_restore = ggml_time_us();
-    const bool kv_back = kv_spilled && llama_kv_unspill(slot.ctx_tgt, true);
-    ubatch.restore();
-    const int  n_hot   = n_hot_room >= 0 ? llama_expert_hotstore_refit(slot.ctx_tgt) : -1;
+    aside.restore();
     const int64_t t_decode = ggml_time_us();
 
     if (res != 0) {
@@ -1789,13 +1839,11 @@ static int process_mtmd_run(const server_slot & slot, size_t idx, size_t idx_end
         return -1;
     }
 
-    SLT_INF(slot, "media run: %zu images + %zu text tokens = %zu tokens, VRAM %zu of %zu MiB asked for, free %zu MiB%s%s%s%s%s, room %.1f ms, encode %.1f ms, restore %.1f ms, decode %.1f ms\n",
+    SLT_INF(slot, "media run: %zu images + %zu text tokens = %zu tokens, VRAM %zu of %zu MiB asked for, free %zu MiB%s%s%s, room %.1f ms, encode %.1f ms, restore %.1f ms, decode %.1f ms\n",
             chunks.size(), text.size(), n, used / (1024*1024), need / (1024*1024), vram_free_0 / (1024*1024),
             on_device ? ", weights on the device" : "",
             on_cpu ? ", on the CPU" : "",
-            ubatch.released() ? ", large ubatch released and back" : "",
-            !kv_spilled ? "" : kv_back ? ", KV cache moved out and back" : ", KV cache moved out and NOT back",
-            n_hot == n_hot_room ? "" : ", hot store refit",
+            aside.moved().c_str(),
             (t_encode - t_room) / 1000.0, (t_restore - t_encode) / 1000.0, (t_decode - t_restore) / 1000.0, (ggml_time_us() - t_decode) / 1000.0);
 
     return 0;
@@ -1849,11 +1897,8 @@ static int process_mtmd_group(const std::vector<const server_slot *> & heads, si
     const size_t vram_free_0 = need > 0 ? llama_vram_free(ctx) : 0;
     const size_t room = need + w_bytes + vram_keep;
 
-    ubatch_step_aside ubatch(slot0);
-    ubatch.release(need > 0 ? need + vram_keep : 0);
-
-    const int  n_hot_room = need > 0 ? llama_expert_hotstore_free_bytes(ctx, room) : -1;
-    const bool kv_spilled = need > 0 && llama_kv_spill(ctx, room);
+    vram_step_aside aside(ctx, slot0.ctx_dft);
+    aside.release(need > 0 ? room : 0, need + vram_keep);
 
     const int64_t t_encode = ggml_time_us();
     const bool on_device = w_bytes > 0 && vram_free_usable(ctx) >= need + w_bytes + vram_keep && mtmd_weights_to_device(mctx);
@@ -1875,9 +1920,7 @@ static int process_mtmd_group(const std::vector<const server_slot *> & heads, si
     }
 
     const int64_t t_restore = ggml_time_us();
-    const bool kv_back = kv_spilled && llama_kv_unspill(ctx, true);
-    ubatch.restore();
-    const int  n_hot   = n_hot_room >= 0 ? llama_expert_hotstore_refit(ctx) : -1;
+    aside.restore();
     const int64_t t_decode = ggml_time_us();
 
     if (res != 0) {
@@ -1981,13 +2024,11 @@ static int process_mtmd_group(const std::vector<const server_slot *> & heads, si
         h0 = h1;
     }
 
-    SLT_INF(slot0, "hydra image group: %zu heads x %zu image tokens + %zu text tokens in %d decode(s), VRAM %zu of %zu MiB asked for, free %zu MiB%s%s%s%s%s, room %.1f ms, encode %.1f ms, restore %.1f ms, decode %.1f ms\n",
+    SLT_INF(slot0, "hydra image group: %zu heads x %zu image tokens + %zu text tokens in %d decode(s), VRAM %zu of %zu MiB asked for, free %zu MiB%s%s%s, room %.1f ms, encode %.1f ms, restore %.1f ms, decode %.1f ms\n",
             heads.size(), nt, n_text_all, n_decodes, used / (1024*1024), need / (1024*1024), vram_free_0 / (1024*1024),
             on_device ? ", weights on the device" : "",
             on_cpu ? ", on the CPU" : "",
-            ubatch.released() ? ", large ubatch released and back" : "",
-            !kv_spilled ? "" : kv_back ? ", KV cache moved out and back" : ", KV cache moved out and NOT back",
-            n_hot == n_hot_room ? "" : ", hot store refit",
+            aside.moved().c_str(),
             (t_encode - t_room) / 1000.0, (t_restore - t_encode) / 1000.0, (t_decode - t_restore) / 1000.0, (ggml_time_us() - t_decode) / 1000.0);
 
     return 0;
@@ -2106,6 +2147,21 @@ private:
 
     server_guard_template guard_tmpl;
 
+    // GPU lease: decode stops and the tenants that step aside for an image encode stay aside, so that another
+    // process can have their VRAM. One at a time. See PLAN-gpu-lease.md section 2.2
+    struct server_gpu_lease {
+        std::string id; // empty = no lease
+        std::string holder;
+        size_t      bytes       = 0;
+        int64_t     t_grant_us  = 0;
+        int64_t     t_expire_us = 0;
+
+        std::unique_ptr<vram_step_aside> aside;
+        bool dft_spilled = false;
+
+        bool active() const { return !id.empty(); }
+    } gpu_lease;
+
     bool add_bos_token = true;
 
     int32_t n_ctx; // total context for all clients / slots
@@ -2179,6 +2235,10 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            if (gpu_lease.active()) {
+                SRV_WRN("gpu lease %s of '%s' ends, the model is unloaded\n", gpu_lease.id.c_str(), gpu_lease.holder.c_str());
+                gpu_lease = {};
+            }
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -2812,6 +2872,9 @@ private:
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
+        });
+        queue_tasks.on_idle_tick([this]() {
+            return gpu_lease.active() && ggml_time_us() >= gpu_lease.t_expire_us;
         });
 
         metrics.init();
@@ -3525,7 +3588,8 @@ private:
             // a draft copied from the thinking into the answer is not a repeat
             g.mon.reset();
             g.phase        = phase;
-            g.trip_pending = false;
+            // an interjection waits for a seam in the next phase, e.g. after a tool call is written
+            g.trip_pending = g.trip_pending && g.interject;
         }
 
         // forced output repeats honestly, and a half written tool call cannot be closed
@@ -3677,11 +3741,15 @@ private:
 
         // the reply so far is a message of its own from here on
         if (slot.task->params.stream) {
-            send_guard_event(slot, json {
+            json event = {
                 {"event",   "note"},
                 {"phase",   guard_phase_name(g.phase)},
                 {"message", json {{"role", "system"}, {"content", note}}},
-            }, true, generation_prompt);
+            };
+            if (g.interject) {
+                event["source"] = "interject";
+            }
+            send_guard_event(slot, event, true, generation_prompt);
         } else {
             g.segments.push_back({ slot.generated.text, note, generation_prompt });
         }
@@ -3703,8 +3771,8 @@ private:
             common_sampler_set_rep_off(slot.smpl.get(), true);
         }
 
-        SLT_INF(slot, "loop guard: note %d added in %s, %d tokens: %s\n",
-                g.n_notes, guard_phase_name(g.phase), (int) add.size(), note.c_str());
+        SLT_INF(slot, "loop guard: %s added in %s, %d tokens: %s\n",
+                g.interject ? "interjection" : string_format("note %d", g.n_notes).c_str(), guard_phase_name(g.phase), (int) add.size(), note.c_str());
 
         slot.task  = std::make_unique<const server_task>(std::move(next));
         slot.state = SLOT_STATE_STARTED;
@@ -3717,7 +3785,8 @@ private:
 
     // does the reply after a note start with a thinking block
     static bool guard_think_after(const server_slot & slot) {
-        return slot.task->params.guard_thinking && slot.task->params.loop_guard.think_after;
+        // the reply after an interjection answers at once
+        return !slot.guard.interject && slot.task->params.guard_thinking && slot.task->params.loop_guard.think_after;
     }
 
     // what the note is wrapped in: the end of the reply, a system turn, the start of the next reply
@@ -4057,6 +4126,16 @@ private:
     void guard_act(server_slot & slot) {
         auto & g = slot.guard;
 
+        if (g.interject) {
+            // without a monitor nothing else tracks the phase
+            g.phase = common_sampler_get_phase(slot.smpl.get());
+
+            // a tool call or the end of the thinking is being written, it cannot be closed
+            if (g.phase == COMMON_SAMPLER_PHASE_FORCED) {
+                return;
+            }
+        }
+
         const std::string text = guard_frame(slot, g.note, guard_think_after(slot));
 
         const llama_tokens add = common_tokenize(vocab, text, false, true);
@@ -4071,11 +4150,17 @@ private:
 
         g.trip_pending = false;
 
-        const bool reflect = slot.task->params.loop_guard.mode == COMMON_LOOP_GUARD_REFLECT;
+        const bool reflect = !g.interject && slot.task->params.loop_guard.mode == COMMON_LOOP_GUARD_REFLECT;
 
         // the token that waits, the reflection and its prompt, the note, and some room to answer
         const int32_t n_need = slot.prompt.n_tokens() + 1 + (int32_t) add.size() + (reflect ? 768 : 256);
         if (n_need > std::max(slot.n_ctx, params_base.n_ctx_max)) {
+            // the reply goes on, and its end reports the interjection as not applied
+            if (g.interject) {
+                SLT_WRN(slot, "no room for the interjection (need %d tokens), the reply goes on\n", n_need);
+                return;
+            }
+
             SLT_WRN(slot, "loop guard: no room to step in (need %d tokens), stopping\n", n_need);
 
             slot.stop           = STOP_TYPE_REPETITION;
@@ -4085,6 +4170,12 @@ private:
             send_final_response(slot);
             slot.release();
 
+            return;
+        }
+
+        if (g.interject) {
+            guard_inject(slot, g.note, add);
+            g.interject = false;
             return;
         }
 
@@ -4471,7 +4562,340 @@ private:
         res->guard_segments   = std::move(slot.guard.segments);
         res->guard_reflection = slot.guard.reflection;
 
+        res->interject_not_applied = slot.guard.interject;
+
         queue_results.send(std::move(res));
+    }
+
+    // a paused or resumed event on the stream of the slot, see PLAN-gpu-lease.md section 2.1
+    void send_control_event(server_slot & slot, const char * event, const char * source) {
+        const auto rt = slot.task->params.res_type;
+        if (!slot.task->params.stream || (rt != TASK_RESPONSE_TYPE_OAI_CHAT && rt != TASK_RESPONSE_TYPE_NONE)) {
+            return;
+        }
+
+        auto res = std::make_unique<server_task_result_cmpl_partial>();
+
+        res->id    = slot.task->id;
+        res->index = slot.task->index;
+
+        res->control = json {
+            {"event",     event},
+            {"source",    source},
+            {"n_decoded", slot.stats.n_gen},
+        };
+
+        res->n_decoded             = slot.stats.n_gen;
+        res->n_prompt_tokens       = slot.n_prompt_tokens();
+        res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
+        res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+
+        res->verbose           = slot.task->params.verbose;
+        res->res_type          = rt;
+        res->oaicompat_model   = slot.task->params.oaicompat_model;
+        res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+
+        queue_results.send(std::move(res));
+    }
+
+    // leave a pause, once neither the client nor a lease holds the slot
+    void slot_unpause(server_slot & slot, bool by_lease) {
+        const bool was = slot.is_paused();
+        if (by_lease) {
+            slot.paused_by_lease = false;
+        } else {
+            slot.paused        = false;
+            slot.pause_pending = false;
+        }
+        if (was && !slot.is_paused()) {
+            SLT_INF(slot, "resumed after %d tokens\n", (int) slot.stats.n_gen);
+            send_control_event(slot, "resumed", by_lease ? "lease" : "client");
+        }
+    }
+
+    // free VRAM as the driver's budget counts it (cudaMemGetInfo), the least of any GPU of the model. SIZE_MAX without a GPU.
+    // On Windows it can read ~500 MiB higher than llama_vram_free(), which also counts NVML. See PLAN-mmproj-lazy-vram.md 7.4
+    size_t vram_budget_free() const {
+        size_t res = SIZE_MAX;
+        for (int i = 0; ggml_backend_dev_t dev = llama_model_get_device(model_tgt, i); ++i) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(dev, &free, &total);
+                res = std::min(res, free);
+            }
+        }
+        return res;
+    }
+
+    // MiB for a log line, -1 without a GPU
+    static int64_t vram_mib(size_t n) {
+        return n == SIZE_MAX ? -1 : (int64_t) (n / (1024*1024));
+    }
+
+    json gpu_lease_status() const {
+        const auto & l = gpu_lease;
+        const int64_t now = ggml_time_us();
+
+        auto or_null = [](size_t n) { return n == SIZE_MAX ? json(nullptr) : json(n); };
+
+        json res = {
+            {"active",      l.active()},
+            {"vram_free",   or_null(llama_vram_free(ctx_tgt))},
+            {"budget_free", or_null(vram_budget_free())},
+        };
+        if (l.active()) {
+            res["lease"]         = l.id;
+            res["holder"]        = l.holder;
+            res["bytes"]         = l.bytes;
+            res["held_ms"]       = (now - l.t_grant_us) / 1000;
+            res["expires_in_ms"] = std::max<int64_t>(0, (l.t_expire_us - now) / 1000);
+        }
+        return res;
+    }
+
+    // stop decoding and make room for `bytes` on the device, until gpu_lease_release()
+    json gpu_lease_grant(const server_task::gpu_lease_req & req) {
+        auto & l = gpu_lease;
+
+        const int64_t t_start = ggml_time_us();
+
+        l.id          = random_string().substr(0, 16);
+        l.holder      = req.holder;
+        l.bytes       = req.bytes;
+        l.t_grant_us  = t_start;
+        l.t_expire_us = t_start + req.ttl_ms * 1000;
+
+        // every slot stops where it is: between two batches, so no decode is in flight
+        int n_paused = 0;
+        for (server_slot & slot : slots) {
+            if (slot.is_processing() && !slot.paused_by_lease) {
+                const bool was = slot.is_paused();
+                slot.paused_by_lease = true;
+                n_paused++;
+                if (!was) {
+                    send_control_event(slot, "paused", "lease");
+                }
+            }
+        }
+
+        const size_t vram_free_0 = llama_vram_free(ctx_tgt);
+
+        // what the ops freed stays mapped to this process until the pools let go of it
+        size_t trimmed = llama_pool_trim(ctx_tgt);
+        if (ctx_dft && ctx_dft != ctx_tgt) {
+            trimmed += llama_pool_trim(ctx_dft);
+        }
+        if (mctx) {
+            mtmd_pool_trim(mctx);
+        }
+
+        // the same tenants as for an image encode, and the margin a growing KV cache keeps
+        const size_t room = req.bytes + (size_t) params_base.kv_spill_margin * 1024 * 1024;
+
+        l.aside = std::make_unique<vram_step_aside>(ctx_tgt, ctx_dft);
+        l.aside->release(room, room);
+        l.dft_spilled = ctx_dft && ctx_dft != ctx_tgt && llama_kv_spill(ctx_dft, room);
+
+        // a spill reserves the graph again
+        trimmed += llama_pool_trim(ctx_tgt);
+
+        const size_t vram_free = llama_vram_free(ctx_tgt);
+        const size_t budget    = vram_budget_free();
+        const size_t freed     = vram_free != SIZE_MAX && vram_free > vram_free_0 ? vram_free - vram_free_0 : 0;
+        // the two counts disagree by hundreds of MiB on Windows, either way round
+        const bool   partial   = vram_free == SIZE_MAX || std::min(vram_free, budget) < req.bytes;
+
+        const int64_t took_ms = (ggml_time_us() - t_start) / 1000;
+
+        SRV_INF("gpu lease %s granted to '%s': %zu MiB asked for, free %" PRId64 " -> %" PRId64 " MiB (budget %" PRId64 " MiB)%s, %d slots paused, pools trimmed %zu MiB%s%s, took %" PRId64 " ms, ttl %" PRId64 " ms\n",
+                l.id.c_str(), l.holder.c_str(), req.bytes / (1024*1024), vram_mib(vram_free_0), vram_mib(vram_free), vram_mib(budget),
+                partial ? ", PARTIAL" : "", n_paused, trimmed / (1024*1024),
+                l.aside->n_hot_room >= 0 ? string_format(", hot store at %d slots", l.aside->n_hot_room).c_str() : "",
+                l.aside->kv_spilled || l.dft_spilled ? ", KV cache moved out" : "",
+                took_ms, req.ttl_ms);
+
+        json res = gpu_lease_status();
+        res["freed"]   = freed;
+        res["partial"] = partial;
+        res["took_ms"] = took_ms;
+        return res;
+    }
+
+    // take the room back and let the slots go on, in the reverse order of gpu_lease_grant()
+    json gpu_lease_release(const char * why) {
+        auto & l = gpu_lease;
+        GGML_ASSERT(l.active());
+
+        const int64_t t_start = ggml_time_us();
+        const int64_t held_ms = (t_start - l.t_grant_us) / 1000;
+
+        if (l.dft_spilled) {
+            llama_kv_unspill(ctx_dft, true);
+        }
+        l.aside->restore();
+
+        const std::string id     = l.id;
+        const std::string holder = l.holder;
+        const std::string moved  = l.aside->moved();
+
+        l = {};
+
+        // a slot the client paused itself stays paused; an interjection that came meanwhile acts now
+        for (server_slot & slot : slots) {
+            if (slot.paused_by_lease) {
+                slot_unpause(slot, true);
+            }
+        }
+
+        // the completions that came during the lease
+        for (size_t n = queue_tasks.queue_tasks_deferred_size(); n > 0; --n) {
+            queue_tasks.pop_deferred_task(-1);
+        }
+
+        const int64_t took_ms = (ggml_time_us() - t_start) / 1000;
+
+        SRV_INF("gpu lease %s of '%s' %s after %" PRId64 " ms%s, free %" PRId64 " MiB, took %" PRId64 " ms\n",
+                id.c_str(), holder.c_str(), why, held_ms, moved.c_str(), vram_mib(llama_vram_free(ctx_tgt)), took_ms);
+
+        json res = gpu_lease_status();
+        res["released"] = id;
+        res["held_ms"]  = held_ms;
+        res["took_ms"]  = took_ms;
+        return res;
+    }
+
+    void handle_gpu_lease(const server_task & task) {
+        const auto & req = task.gpu_lease;
+        auto & l = gpu_lease;
+
+        json data;
+        switch (req.op) {
+            case server_task::gpu_lease_req::GRANT:
+                if (l.active()) {
+                    send_error(task, string_format("the GPU is lent to '%s' (lease %s) for %" PRId64 " ms more",
+                            l.holder.c_str(), l.id.c_str(), std::max<int64_t>(0, (l.t_expire_us - ggml_time_us()) / 1000)), ERROR_TYPE_CONFLICT);
+                    return;
+                }
+                data = gpu_lease_grant(req);
+                break;
+            case server_task::gpu_lease_req::RENEW:
+                if (!l.active() || l.id != req.id) {
+                    send_error(task, "no such lease, it may have expired", ERROR_TYPE_NOT_FOUND);
+                    return;
+                }
+                l.t_expire_us = ggml_time_us() + req.ttl_ms * 1000;
+                data = gpu_lease_status();
+                break;
+            case server_task::gpu_lease_req::RELEASE:
+                if (!l.active() || l.id != req.id) {
+                    send_error(task, "no such lease, it may have expired", ERROR_TYPE_NOT_FOUND);
+                    return;
+                }
+                data = gpu_lease_release("released");
+                break;
+            case server_task::gpu_lease_req::STATUS:
+                data = gpu_lease_status();
+                break;
+        }
+
+        auto res = std::make_unique<server_task_result_gpu_lease>();
+        res->id   = task.id;
+        res->data = std::move(data);
+        queue_results.send(std::move(res));
+    }
+
+    // a holder that crashed cannot park the model for longer than its TTL
+    void gpu_lease_check_expiry() {
+        if (gpu_lease.active() && ggml_time_us() >= gpu_lease.t_expire_us) {
+            SRV_WRN("gpu lease %s of '%s' expired, taking the GPU back\n", gpu_lease.id.c_str(), gpu_lease.holder.c_str());
+            gpu_lease_release("expired");
+        }
+    }
+
+    // pause, resume and interject on a completion, see PLAN-gpu-lease.md section 2.1.
+    // A hydra request has a slot per head: pause and resume act on all of them
+    void handle_generation_control(const server_task & task, server_task_result_control & res) {
+        std::vector<server_slot *> targets;
+        for (server_slot & slot : slots) {
+            if (slot.is_processing() && slot.task && slot.task->params.oaicompat_cmpl_id == task.params.control_cmpl_id) {
+                if (slot.rt || slot.audio_stream || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
+                    res.success = false;
+                    res.message = "pause, resume and interject act on a text completion only";
+                    return;
+                }
+                targets.push_back(&slot);
+            }
+        }
+
+        switch (task.params.control_action) {
+            case SERVER_CONTROL_ACTION_PAUSE:
+                for (server_slot * slot : targets) {
+                    if (slot->paused) {
+                        continue;
+                    }
+                    // held by a lease at a clean point: the pause holds from now, and the release does not resume
+                    if (slot->paused_by_lease && slot->state == SLOT_STATE_GENERATING && slot->spec_draft.empty()) {
+                        slot->paused = true;
+                        send_control_event(*slot, "paused", "client");
+                        continue;
+                    }
+                    slot->pause_pending = true;
+                }
+                break;
+            case SERVER_CONTROL_ACTION_RESUME:
+                for (server_slot * slot : targets) {
+                    slot_unpause(*slot, false);
+                }
+                break;
+            case SERVER_CONTROL_ACTION_INTERJECT:
+                {
+                    if (targets.size() != 1) {
+                        res.success = false;
+                        res.message = string_format("interject acts on one reply, this request has %zu", targets.size());
+                        return;
+                    }
+                    if (!guard_tmpl.ok) {
+                        res.success = false;
+                        res.message = "interject needs a chat template that renders a system message after an assistant message, see PLAN-loop-guard.md";
+                        return;
+                    }
+                    if (task.params.control_text.empty()) {
+                        res.success = false;
+                        res.message = "interject needs a text";
+                        return;
+                    }
+
+                    server_slot & slot = *targets[0];
+
+                    // the note is framed by the phase, and only the budget sampler knows when the reply is in its thinking
+                    const auto & sp = slot.task->params.sampling;
+                    const bool phase_known = sp.reasoning_budget_start.empty() || sp.reasoning_control || sp.reasoning_budget_tokens >= 0 || sp.grammar_lazy;
+                    if (slot.task->params.guard_thinking && !phase_known) {
+                        res.success = false;
+                        res.message = "interject on a reply that may think needs \"reasoning_control\": true in the request, or --loop-guard log";
+                        return;
+                    }
+                    if (slot.guard.reflecting) {
+                        res.success = false;
+                        res.message = "the loop guard is reflecting on this reply, try again";
+                        return;
+                    }
+
+                    auto & g = slot.guard;
+                    g.interject    = true;
+                    g.trip_pending = true;
+                    g.n_wait       = 0;
+                    g.note         = task.params.control_text;
+
+                    SLT_INF(slot, "interjection armed after %d tokens\n", (int) slot.stats.n_gen);
+
+                    slot_unpause(slot, false);
+                } break;
+            default:
+                GGML_ABORT("not a generation control action");
+        }
+
+        res.success = true;
     }
 
     void send_embedding(const server_slot & slot, const common_batch & batch) {
@@ -5361,6 +5785,13 @@ private:
                         break;
                     }
 
+                    // the GPU is lent, the task waits for the release. This also keeps image encodes off the lent memory
+                    if (gpu_lease.active()) {
+                        SRV_DBG("gpu lease %s held, defer task, id_task = %d\n", gpu_lease.id.c_str(), task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
                     if (task.cli) {
@@ -5443,6 +5874,10 @@ private:
                         }
                     }
                 } break;
+            case SERVER_TASK_TYPE_GPU_LEASE:
+                {
+                    handle_gpu_lease(task);
+                } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
                     // release slot linked with the task id
@@ -5479,6 +5914,10 @@ private:
                         // act on the live slot mid generation, never defer
                         common_sampler_reasoning_budget_force(slot->smpl.get());
                         res->success = true;
+                    } else if (task.params.control_action == SERVER_CONTROL_ACTION_PAUSE
+                            || task.params.control_action == SERVER_CONTROL_ACTION_RESUME
+                            || task.params.control_action == SERVER_CONTROL_ACTION_INTERJECT) {
+                        handle_generation_control(task, *res);
                     } else if (slot->rt) {
                         // a cancel acts now, everything else runs after what is already queued
                         if (task.params.control_action == SERVER_CONTROL_ACTION_RESPONSE_CANCEL) {
@@ -5998,13 +6437,15 @@ private:
         }
 #endif
 
+        gpu_lease_check_expiry();
+
         // check if all slots are idle
-        // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
+        // a realtime slot waiting for audio has no work, the next audio control task wakes the loop. So has a paused slot
         {
             bool all_idle = true;
 
             for (auto & slot : slots) {
-                if (slot.is_processing() && !slot.audio_wait) {
+                if (slot.is_processing() && !slot.audio_wait && !slot.is_paused()) {
                     all_idle = false;
                     break;
                 }
@@ -6014,6 +6455,11 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 metrics_flush_idle();
+
+                // a lease holds the room it made, the release takes it back
+                if (gpu_lease.active()) {
+                    return;
+                }
 
                 // Take the expert hot store back up to what fits now that nothing is running.
                 // A resize that ran while the device was momentarily short gives up slots that
@@ -6139,7 +6585,7 @@ private:
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
     void process_realtime_slots() {
         iterate(slots, [&](server_slot & slot) {
-            if (!slot.is_processing() || !slot.rt) {
+            if (!slot.is_processing() || !slot.rt || slot.is_paused()) {
                 return;
             }
             if (!slot.rt->update()) {
@@ -6153,7 +6599,7 @@ private:
 
     void process_tts_slots() {
         iterate(slots, [&](server_slot & slot) {
-            if (!slot.is_processing() || slot.task->type != SERVER_TASK_TYPE_TTS) {
+            if (!slot.is_processing() || slot.task->type != SERVER_TASK_TYPE_TTS || slot.is_paused()) {
                 return;
             }
 
@@ -6295,10 +6741,20 @@ private:
             }
         });
 
-        // loop guard: act on a recorded trip. No draft is in flight here, and the slot leaves the generating state
+        // loop guard: act on a recorded trip. No draft is in flight here, and the slot leaves the generating state.
+        // A pause lands here too, so the token that waits is decoded once it resumes
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state == SLOT_STATE_GENERATING && slot.guard.trip_pending && slot.spec_draft.empty()) {
+            if (slot.state != SLOT_STATE_GENERATING || !slot.spec_draft.empty() || slot.is_paused()) {
+                return;
+            }
+            if (slot.guard.trip_pending) {
                 guard_act(slot);
+            }
+            if (slot.state == SLOT_STATE_GENERATING && slot.pause_pending) {
+                slot.pause_pending = false;
+                slot.paused        = true;
+                SLT_INF(slot, "paused after %d tokens\n", (int) slot.stats.n_gen);
+                send_control_event(slot, "paused", "client");
             }
         });
 
@@ -6314,6 +6770,10 @@ private:
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                return;
+            }
+
+            if (slot.is_paused()) {
                 return;
             }
 
@@ -6479,6 +6939,10 @@ private:
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                    return;
+                }
+
+                if (slot.is_paused()) {
                     return;
                 }
 
@@ -9332,8 +9796,20 @@ void server_routes::init_routes() {
             res->error(format_error_response("missing completion id", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (action != "reasoning_end") {
+        static const std::map<std::string, server_control_action> actions = {
+            { "reasoning_end", SERVER_CONTROL_ACTION_REASONING_END },
+            { "pause",         SERVER_CONTROL_ACTION_PAUSE         },
+            { "resume",        SERVER_CONTROL_ACTION_RESUME        },
+            { "interject",     SERVER_CONTROL_ACTION_INTERJECT     },
+        };
+        const auto it = actions.find(action);
+        if (it == actions.end()) {
             res->error(format_error_response("unknown control action", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string text = json_value(body, "text", std::string());
+        if (it->second == SERVER_CONTROL_ACTION_INTERJECT && text.empty()) {
+            res->error(format_error_response("interject needs a \"text\"", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
 
@@ -9342,7 +9818,8 @@ void server_routes::init_routes() {
             server_task task(SERVER_TASK_TYPE_CONTROL);
             task.id              = rd.get_new_id();
             task.params.control_cmpl_id = cmpl_id;
-            task.params.control_action  = SERVER_CONTROL_ACTION_REASONING_END;
+            task.params.control_action  = it->second;
+            task.params.control_text    = text;
             rd.post_task(std::move(task));
         }
 
@@ -9357,6 +9834,78 @@ void server_routes::init_routes() {
         }
         res->ok(result->to_json());
         return res;
+    };
+
+    // GPU lease, see PLAN-gpu-lease.md section 2.2. The work is a task on the main loop
+    auto run_gpu_lease = [this](const server_http_req & req, std::unique_ptr<server_res_generator> res, server_task::gpu_lease_req && op) {
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_GPU_LEASE);
+            task.id        = rd.get_new_id();
+            task.gpu_lease = std::move(op);
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    // a lease is short: a crashed holder must not park the model for long
+    auto gpu_lease_ttl = [](const json & body) {
+        return std::clamp<int64_t>(json_value(body, "ttl_ms", (int64_t) 10000), 100, 600000);
+    };
+
+    this->get_gpu_lease = [this, run_gpu_lease](const server_http_req & req) {
+        auto res = create_response();
+        server_task::gpu_lease_req op;
+        op.op = server_task::gpu_lease_req::STATUS;
+        return run_gpu_lease(req, std::move(res), std::move(op));
+    };
+
+    this->post_gpu_lease = [this, run_gpu_lease, gpu_lease_ttl](const server_http_req & req) {
+        auto res = create_response();
+        const json body = req.body.empty() ? json::object() : json::parse(req.body);
+
+        const int64_t bytes = json_value(body, "bytes", (int64_t) 0);
+        if (bytes <= 0) {
+            res->error(format_error_response("a lease needs \"bytes\" > 0", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        server_task::gpu_lease_req op;
+        op.op     = server_task::gpu_lease_req::GRANT;
+        op.bytes  = (size_t) bytes;
+        op.ttl_ms = gpu_lease_ttl(body);
+        op.holder = json_value(body, "holder", std::string("unnamed"));
+        return run_gpu_lease(req, std::move(res), std::move(op));
+    };
+
+    this->post_gpu_lease_renew = [this, run_gpu_lease, gpu_lease_ttl](const server_http_req & req) {
+        auto res = create_response();
+        const json body = req.body.empty() ? json::object() : json::parse(req.body);
+
+        server_task::gpu_lease_req op;
+        op.op     = server_task::gpu_lease_req::RENEW;
+        op.id     = req.get_param("id");
+        op.ttl_ms = gpu_lease_ttl(body);
+        return run_gpu_lease(req, std::move(res), std::move(op));
+    };
+
+    this->delete_gpu_lease = [this, run_gpu_lease](const server_http_req & req) {
+        auto res = create_response();
+        server_task::gpu_lease_req op;
+        op.op = server_task::gpu_lease_req::RELEASE;
+        op.id = req.get_param("id");
+        return run_gpu_lease(req, std::move(res), std::move(op));
     };
 
     this->post_responses_oai = [this](const server_http_req & req) {

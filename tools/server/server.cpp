@@ -187,6 +187,10 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/chat/completions",         ex_wrapper(routes.post_chat_completions));
     ctx_http.post("/v1/chat/completions",      ex_wrapper(routes.post_chat_completions));
     ctx_http.post("/v1/chat/completions/control", ex_wrapper(routes.post_control));
+    ctx_http.get ("/gpu/lease",                ex_wrapper(routes.get_gpu_lease));
+    ctx_http.post("/gpu/lease",                ex_wrapper(routes.post_gpu_lease));
+    ctx_http.post("/gpu/lease/:id",            ex_wrapper(routes.post_gpu_lease_renew));
+    ctx_http.del ("/gpu/lease/:id",            ex_wrapper(routes.delete_gpu_lease));
     ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
@@ -527,6 +531,21 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_lora_adapters          = models_routes->proxy_post;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
+
+    // a GPU lease belongs to one model instance and its VRAM, send it to the instance
+    {
+        server_http_context::handler_t no_lease = [](const server_http_req &) {
+            auto res = std::make_unique<server_http_res>();
+            json error_data = format_error_response("the router has no GPU lease, ask the model instance", ERROR_TYPE_NOT_SUPPORTED);
+            res->status = json_value(error_data, "code", 501);
+            res->data   = safe_json_to_str({{ "error", error_data }});
+            return res;
+        };
+        routes.get_gpu_lease        = no_lease;
+        routes.post_gpu_lease       = no_lease;
+        routes.post_gpu_lease_renew = no_lease;
+        routes.delete_gpu_lease     = no_lease;
+    }
 
     // custom routes for router
     routes.get_props                   = models_routes->get_router_props;

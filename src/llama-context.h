@@ -107,6 +107,9 @@ struct llama_context {
     ggml_backend_t backend_gpu() const;
     size_t scratch_large = 0;
 
+    // unmap what the scratch pools of the GPU backends do not use, see llama_pool_trim()
+    size_t pool_trim();
+
     // size the compute buffers for n_ubatch_new; a growth takes VRAM from the expert hot store first, a shrink
     // gives it back unless refit is false. false when the buffers stay at the old size
     bool set_n_ubatch(uint32_t n_ubatch_new, bool refit = true);

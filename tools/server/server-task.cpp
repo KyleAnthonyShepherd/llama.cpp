@@ -375,6 +375,9 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"tokens_cached",       n_tokens_cached},
         {"timings",             stats.to_json()},
     };
+    if (interject_not_applied) {
+        res["interject"] = "not_applied";
+    }
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
@@ -483,6 +486,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         }
     }
 
+    if (interject_not_applied) {
+        res["interject"] = "not_applied";
+    }
+
     // extra fields for debugging purposes
     if (verbose) {
         res["__verbose"] = to_json_non_oaicompat();
@@ -535,6 +542,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
         {"system_fingerprint", std::string(llama_build_info())},
         {"object",             "chat.completion.chunk"},
     });
+
+    if (interject_not_applied) {
+        deltas.back()["interject"] = "not_applied";
+    }
 
     if (include_usage) {
         // OpenAI API spec for chat.completion.chunks specifies an empty `choices` array for the last chunk when including usage
@@ -1044,6 +1055,9 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         }
         return; // an event has no text
     }
+    if (!control.is_null()) {
+        return;
+    }
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
@@ -1111,6 +1125,9 @@ json server_task_result_cmpl_partial::to_json_non_oaicompat() {
         {"tokens_predicted", n_decoded},
         {"tokens_evaluated", n_prompt_tokens},
     };
+    if (!control.is_null()) {
+        res["control"] = control;
+    }
     // populate the timings object when needed (usually for the last response or with timings_per_token enabled)
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
@@ -1187,6 +1204,11 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
     if (!loop_guard.is_null()) {
         add_delta(json::object());
         deltas.back()["loop_guard"] = loop_guard;
+        return deltas;
+    }
+    if (!control.is_null()) {
+        add_delta(json::object());
+        deltas.back()["control"] = control;
         return deltas;
     }
 

@@ -7496,6 +7496,9 @@ static void ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
     // nothing may still read the scratch
     ggml_backend_cuda_synchronize(backend);
 
+    size_t mapped_before = 0, used = 0, peak = 0;
+    ggml_backend_cuda_pool_stats(backend, &mapped_before, &used, &peak);
+
     for (auto & pools : cuda_ctx->pools) {
         for (auto & pool : pools) {
             if (pool) {
@@ -7503,6 +7506,17 @@ static void ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
             }
         }
     }
+
+#ifdef USE_CUDA_GRAPH
+    // a captured graph replays the scratch addresses it was given at capture time, and those are no longer mapped
+    size_t mapped_after = 0;
+    ggml_backend_cuda_pool_stats(backend, &mapped_after, &used, &peak);
+    if (mapped_after < mapped_before) {
+        cuda_ctx->cuda_graphs.clear();
+    }
+#else
+    GGML_UNUSED(mapped_before);
+#endif // USE_CUDA_GRAPH
 }
 
 // true if the device runs this FLASH_ATTN_EXT op on the MMA kernel. Only the shapes and types are read,

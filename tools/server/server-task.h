@@ -33,6 +33,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_GPU_LEASE, // see PLAN-gpu-lease.md section 2.2
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -66,6 +67,10 @@ enum server_control_action {
     SERVER_CONTROL_ACTION_RESPONSE_CREATE, // generate after control_text, see control_response
     SERVER_CONTROL_ACTION_RESPONSE_CANCEL, // stop the response being generated
     SERVER_CONTROL_ACTION_CLEAR,           // drop the conversation
+    // chat completions, see PLAN-gpu-lease.md section 2.1
+    SERVER_CONTROL_ACTION_PAUSE,     // stop decoding at the next clean point, the stream stays open
+    SERVER_CONTROL_ACTION_RESUME,    // go on decoding
+    SERVER_CONTROL_ACTION_INTERJECT, // close the reply, add control_text as a system note, open a new reply
 };
 
 // a response of a realtime conversation
@@ -229,6 +234,17 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;
+
+    // used by SERVER_TASK_TYPE_GPU_LEASE
+    struct gpu_lease_req {
+        enum op_type { GRANT, RENEW, RELEASE, STATUS };
+        op_type     op     = STATUS;
+        std::string id;     // RENEW, RELEASE
+        std::string holder; // GRANT
+        size_t      bytes  = 0;
+        int64_t     ttl_ms = 0;
+    };
+    gpu_lease_req gpu_lease;
 
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
@@ -472,6 +488,9 @@ struct server_task_result_cmpl_final : server_task_result {
     json guard_messages = json::array(); // to be populated by update()
     std::string guard_reflection;
 
+    // an interjection was armed and the reply ended before it found a seam
+    bool interject_not_applied = false;
+
     // for OpenAI Responses API
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
@@ -543,6 +562,8 @@ struct server_task_result_cmpl_partial : server_task_result {
     json        loop_guard;
     bool        guard_split = false;     // the event closes the assistant message
     std::string guard_generation_prompt; // of the reply opened after the note
+    // generation control event (paused, resumed), sent in a chunk of its own with no text. See PLAN-gpu-lease.md
+    json        control;
     bool audio_commit_drained = false; // realtime: non-final commit has fully decoded
     completion_token_output prob_output;
     server_slot_stats stats;
@@ -730,6 +751,14 @@ struct server_task_result_control : server_task_result {
             out["message"] = message;
         }
         return out;
+    }
+};
+
+struct server_task_result_gpu_lease : server_task_result {
+    json data;
+
+    virtual json to_json() override {
+        return data;
     }
 };
 

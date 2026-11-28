@@ -357,6 +357,9 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 if (res) {
                     break; // new task arrived or terminate
                 }
+                if (callback_idle_tick && callback_idle_tick()) {
+                    break; // something is due, run update_slots() again
+                }
                 // otherwise, loop again to check sleeping condition
             }
         }

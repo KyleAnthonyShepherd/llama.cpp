@@ -1958,6 +1958,27 @@ ggml_backend_t llama_context::backend_gpu() const {
     return nullptr;
 }
 
+size_t llama_context::pool_trim() {
+    typedef void (*pool_trim_t)(ggml_backend_t backend);
+
+    size_t freed = 0;
+    for (auto * backend : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto fn = reg ? (pool_trim_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_trim") : nullptr;
+        if (fn) {
+            const size_t before = llama_backend_pool_mapped(backend);
+            fn(backend);
+            const size_t after = llama_backend_pool_mapped(backend);
+            freed += before > after ? before - after : 0;
+        }
+    }
+    return freed;
+}
+
 static bool llama_backend_pool_reserve(ggml_backend_t backend, size_t size) {
     typedef bool (*pool_reserve_t)(ggml_backend_t backend, size_t size);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
@@ -6704,6 +6725,10 @@ bool llama_kv_unspill(struct llama_context * ctx, bool force) {
 
 size_t llama_vram_free(const struct llama_context * ctx) {
     return ctx->vram_free();
+}
+
+size_t llama_pool_trim(struct llama_context * ctx) {
+    return ctx->pool_trim();
 }
 
 void llama_model_set_vram_reserve(struct llama_model * model, size_t n_bytes) {

@@ -45,6 +45,7 @@ private:
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
+    std::function<bool(void)>                 callback_idle_tick;
 
 public:
     ~server_queue() { worker_stop(); }
@@ -134,6 +135,13 @@ public:
     // note: caller will hold mutex_tasks while calling the callbacks
     void on_sleeping_state(std::function<void(bool)> callback) {
         callback_sleeping_state.push_back(std::move(callback));
+    }
+
+    // Register a check that runs about once a second while the queue waits with nothing to do. When it returns
+    // true, the loop runs update_slots() again, for work that is due by time (e.g. a GPU lease that expires)
+    // note: caller will hold mutex_tasks while calling the callback
+    void on_idle_tick(std::function<bool(void)> callback) {
+        callback_idle_tick = std::move(callback);
     }
 
 private:

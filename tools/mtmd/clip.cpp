@@ -8595,6 +8595,10 @@ size_t clip_weights_device_bytes(const struct clip_ctx * ctx) {
     return ctx->weights_device_bytes();
 }
 
+void clip_pool_trim(struct clip_ctx * ctx) {
+    ctx->pool_trim();
+}
+
 bool clip_weights_to_device(struct clip_ctx * ctx) {
     return ctx->weights_to_device();
 }

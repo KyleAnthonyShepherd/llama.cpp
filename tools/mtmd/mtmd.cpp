@@ -3300,6 +3300,14 @@ void mtmd_weights_to_host(mtmd_context * ctx) {
     }
 }
 
+void mtmd_pool_trim(mtmd_context * ctx) {
+    for (clip_ctx * c : {ctx->ctx_v, ctx->ctx_a}) {
+        if (c) {
+            clip_pool_trim(c);
+        }
+    }
+}
+
 size_t mtmd_batch_encode_vram_used(mtmd_batch * batch, bool * on_cpu) {
     const clip_ctx * ctx = batch->entries.empty() ? nullptr : batch->ctx->get_clip_ctx(batch->entries[0]);
     const clip_encode_stats stats = ctx ? clip_get_encode_stats(ctx) : clip_encode_stats{};

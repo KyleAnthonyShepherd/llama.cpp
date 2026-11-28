@@ -408,6 +408,9 @@ MTMD_API size_t mtmd_weights_device_bytes(mtmd_context * ctx);
 MTMD_API bool   mtmd_weights_to_device(mtmd_context * ctx);
 MTMD_API void   mtmd_weights_to_host(mtmd_context * ctx);
 
+// unmap what the encoders' backend scratch pools do not use, so that another process can have it
+MTMD_API void   mtmd_pool_trim(mtmd_context * ctx);
+
 
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.

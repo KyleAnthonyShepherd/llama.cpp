@@ -165,6 +165,9 @@ size_t clip_weights_device_bytes(const struct clip_ctx * ctx);
 bool   clip_weights_to_device(struct clip_ctx * ctx);
 void   clip_weights_to_host(struct clip_ctx * ctx);
 
+// unmap what the backend scratch pool does not use
+void   clip_pool_trim(struct clip_ctx * ctx);
+
 // what the last clip_encode() took from the device over what ctx held before
 struct clip_encode_stats {
     size_t graph;           // compute buffers

@@ -168,6 +168,10 @@ LLAMA_API bool llama_kv_spill(struct llama_context * ctx, size_t need_bytes);
 // Free VRAM as llama_kv_spill() counts it: the least any GPU of ctx has.
 LLAMA_API size_t llama_vram_free(const struct llama_context * ctx);
 
+// Unmap the unused memory of the scratch pools of every GPU backend of ctx, so that another process can have it.
+// Waits for the backends. Returns the bytes unmapped.
+LLAMA_API size_t llama_pool_trim(struct llama_context * ctx);
+
 // VRAM to keep free for a tenant outside the contexts of model that takes it for a while (an image
 // encode). A growing KV cache keeps it free on top of kv_spill_margin, and so does the expert hot
 // store when it refits. Nothing is freed by the call itself.
