@@ -217,6 +217,10 @@ struct server_task {
     // prefills its own tail. Heads get the result indices 0..N-1, the root gets N (see PLAN-hydra.md)
     bool hydra = false;
 
+    // hydra head: the root's token count (the prefix it shares with the other heads), so a KV cache growth can size
+    // the unified pool for the root plus every head's tail rather than for one head
+    int32_t hydra_n_root = 0;
+
     // hydra: the chat session of this head (each head renders its own tail), used for its result state
     std::shared_ptr<const common_chat_session> chat_session;
 

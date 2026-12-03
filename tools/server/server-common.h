@@ -270,6 +270,10 @@ public:
     bool validate(const struct llama_context * ctx) const;
 
     server_tokens clone() const;
+
+    // a copy whose media chunks hold no pixels or samples (placeholders with the same ids and token counts), for a
+    // prompt whose media are already in the KV cache, e.g. the root of a hydra head: a preprocessed page is ~10 MB
+    server_tokens clone_placeholders() const;
 };
 
 

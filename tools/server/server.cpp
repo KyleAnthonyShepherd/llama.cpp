@@ -23,7 +23,28 @@
 #include <windows.h>
 #endif
 
+#if defined(__GLIBC__)
+#include <cstdlib>
+#include <malloc.h>
+#endif
+
 static std::function<void(int)> shutdown_handler;
+
+// glibc keeps what a thread frees in that thread's arena (64 MB heaps) and does not return it to the OS. The HTTP
+// threads decode and preprocess every image of a request (a page is a few to tens of MB), so over a long image job
+// the arenas held ~10 GB of freed memory on a 32 GB server, and that pushed the mmapped expert weights out of the
+// page cache. Two arenas, and blocks of 4 MB and up in their own mapping (unmapped on free), keep the freed memory
+// out of the process. Environment variables the user sets (MALLOC_ARENA_MAX, MALLOC_MMAP_THRESHOLD_) win
+static void server_tune_malloc() {
+#if defined(__GLIBC__)
+    if (getenv("MALLOC_ARENA_MAX") == nullptr) {
+        mallopt(M_ARENA_MAX, 2);
+    }
+    if (getenv("MALLOC_MMAP_THRESHOLD_") == nullptr) {
+        mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
+    }
+#endif
+}
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
 static inline void signal_handler(int signal) {
@@ -796,6 +817,9 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 
 int llama_server(int argc, char ** argv) {
     server_role role;
+
+    // before any thread starts, so no thread gets an arena of its own
+    server_tune_malloc();
 
     std::setlocale(LC_NUMERIC, "C");
 

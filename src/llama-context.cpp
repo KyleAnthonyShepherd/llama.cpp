@@ -3484,6 +3484,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                             continue;
                         }
+
+                        // the grow factor's compute buffers may not fit when the exact need does (1.5x of a 100k
+                        // cache on a 6 GB card), so try what this batch needs before failing it
+                        const uint32_t n_exact = std::min(cparams.n_ctx_max, n_needed);
+                        if (n_exact < n_target && n_exact > cparams.n_ctx && set_n_ctx(n_exact) == 0) {
+                            LLAMA_LOG_INFO("%s: retrying batch size %d after growing n_ctx to the size it needs\n", __func__, balloc->get_n_tokens());
+
+                            continue;
+                        }
                     }
 
                     LLAMA_LOG_WARN("%s: failed to find a memory slot for batch of size %d\n", __func__, balloc->get_n_tokens());

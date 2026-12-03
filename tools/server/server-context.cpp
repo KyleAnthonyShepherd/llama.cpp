@@ -46,6 +46,10 @@
 #include <windows.h>
 #endif
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
@@ -3725,8 +3729,9 @@ private:
         next.params  = slot.task->params;
 
         // a child (n_cmpl or hydra head) stays one
-        next.id_parent = slot.task->id_parent;
-        next.hydra     = slot.task->hydra;
+        next.id_parent    = slot.task->id_parent;
+        next.hydra        = slot.task->hydra;
+        next.hydra_n_root = slot.task->hydra_n_root;
 
         // the hop must reuse the whole slot
         next.params.cache_prompt = true;
@@ -3828,8 +3833,9 @@ private:
         next.id        = slot.task->id;
         next.index     = slot.task->index;
         next.id_slot   = slot.task->id_slot;
-        next.id_parent = slot.task->id_parent;
-        next.hydra     = slot.task->hydra;
+        next.id_parent    = slot.task->id_parent;
+        next.hydra        = slot.task->hydra;
+        next.hydra_n_root = slot.task->hydra_n_root;
 
         // response formatting of the request, so that the events of the reflection reach its stream
         next.params.res_type          = slot.task->params.res_type;
@@ -6456,6 +6462,18 @@ private:
 
                 metrics_flush_idle();
 
+#if defined(__GLIBC__)
+                // once per busy -> idle: free pages inside the heaps stay resident until trimmed, and the
+                // finished tasks' tokens and images were just freed
+                if (!malloc_trimmed) {
+                    malloc_trimmed = true;
+
+                    const int64_t t_start = ggml_time_us();
+                    malloc_trim(0);
+                    SRV_DBG("malloc_trim while idle took %.1f ms\n", (ggml_time_us() - t_start) / 1e3);
+                }
+#endif
+
                 // a lease holds the room it made, the release takes it back
                 if (gpu_lease.active()) {
                     return;
@@ -6482,6 +6500,8 @@ private:
                 return; // skip further processing
 
             } else {
+                malloc_trimmed = false;
+
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
@@ -8299,6 +8319,9 @@ private:
     // last slot count reported by the idle refit, so a steady state stays quiet in the log
     int32_t n_hot_idle = -1;
 
+    // glibc: the freed memory was handed back once since the server last went idle (see server_tune_malloc())
+    bool malloc_trimmed = true;
+
     // when the last hydra head finished, 0 = nothing to trim (hydra_trim)
     int64_t t_head_done_us = 0;
 
@@ -8393,12 +8416,27 @@ private:
     // of the expert hot store. Generation that outruns the headroom grows reactively in
     // maybe_grow_mid_generation(), which costs one resize per headroom worth of tokens
     int32_t n_ctx_want_for_request(const server_slot & slot) const {
-        const int32_t n_predict = slot.task->params.n_predict;
-
         // -1 is "generate until something else stops it", so only the ceiling bounds it
-        const int32_t n_gen_max = n_predict >= 0 ? n_predict : params_base.n_ctx_max;
+        const auto n_headroom = [&](const server_task & task) {
+            const int32_t n_predict = task.params.n_predict;
+            const int32_t n_gen_max = n_predict >= 0 ? n_predict : params_base.n_ctx_max;
+            return std::min(n_gen_max, params_base.n_ctx_grow_headroom);
+        };
 
-        int32_t n_needed = slot.task->n_tokens() + std::min(n_gen_max, params_base.n_ctx_grow_headroom);
+        // the heads of a hydra share one unified pool: the root once, then every head's tail and headroom. Sized
+        // for this head alone, the heads' first image group did not fit, and the growth inside llama_decode()
+        // then asked for 1.5x the cache, whose compute buffers did not fit a 6 GB card at a 99k root
+        if (slot.task->hydra && slot.task->is_child() && slot.task->hydra_n_root > 0 && params_base.kv_unified) {
+            int64_t n_pool = slot.task->hydra_n_root;
+            for (const auto & other : slots) {
+                if (other.task && other.task->hydra && other.task->id_parent == slot.task->id_parent) {
+                    n_pool += other.task->n_tokens() - slot.task->hydra_n_root + n_headroom(*other.task);
+                }
+            }
+            return (int32_t) std::min<int64_t>(n_pool, params_base.n_ctx_max);
+        }
+
+        int32_t n_needed = slot.task->n_tokens() + n_headroom(*slot.task);
 
         // nothing past the context budget is ever processed, so do not size the cache for it
         // (+1 for the cell the last sampled token lands in)
@@ -9244,7 +9282,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_hydra(const server_h
                     throw std::invalid_argument(string_format("hydra: head %d: %zu media files for %zu media markers", i, head_files.size(), n_tail_media + root_files.size()));
                 }
 
-                tokens = root.tokens.clone();
+                // the head takes the root's cells from the root slot and never encodes the root's media itself, so
+                // it keeps only placeholders: N heads with full copies held N x the root's preprocessed pages in RAM
+                tokens = root.tokens.clone_placeholders();
 
                 if (n_tail_media == 0) {
                     for (const llama_token tok : tokenize_mixed(ctx_server.vocab, json(tail), false, true)) {
@@ -9268,7 +9308,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_hydra(const server_h
             }
 
             server_task task = make_task(head_data, std::move(tokens), head_session);
-            task.id_parent = root.id;
+            task.id_parent    = root.id;
+            task.hydra_n_root = root.n_tokens();
 
             root.child_tasks.push_back(std::move(task));
         }

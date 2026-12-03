@@ -1021,6 +1021,18 @@ server_tokens server_tokens::clone() const {
     return res;
 }
 
+server_tokens server_tokens::clone_placeholders() const {
+    server_tokens res;
+    res.has_mtmd = has_mtmd;
+    res.tokens   = tokens;
+    for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
+        mtmd::input_chunk_ptr chunk(mtmd_input_chunk_get_placeholder(it->second.get()));
+        GGML_ASSERT(chunk != nullptr && "failed to create placeholder chunk");
+        res.map_idx_to_media[it->first] = std::move(chunk);
+    }
+    return res;
+}
+
 //
 // tokenizer and input processing utils
 //
