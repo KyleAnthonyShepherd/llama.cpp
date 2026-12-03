@@ -8433,11 +8433,17 @@ private:
         // the heads of a hydra share one unified pool: the root once, then every head's tail and headroom. Sized
         // for this head alone, the heads' first image group did not fit, and the growth inside llama_decode()
         // then asked for 1.5x the cache, whose compute buffers did not fit a 6 GB card at a 99k root
-        if (slot.task->hydra && slot.task->is_child() && slot.task->hydra_n_root > 0 && params_base.kv_unified) {
-            int64_t n_pool = slot.task->hydra_n_root;
+        // The root sizes the same pool: its heads are launched (waiting) before it prefills, so it can grow - or
+        // shrink, after a larger root - once for the whole hydra
+        const bool is_root = slot.task->hydra && !slot.task->is_child();
+        if (params_base.kv_unified && ((slot.task->hydra && slot.task->is_child() && slot.task->hydra_n_root > 0) || is_root)) {
+            const int   id_hydra = is_root ? slot.task->id : slot.task->id_parent;
+            const int32_t n_root = is_root ? slot.task->n_tokens() : slot.task->hydra_n_root;
+
+            int64_t n_pool = n_root;
             for (const auto & other : slots) {
-                if (other.task && other.task->hydra && other.task->id_parent == slot.task->id_parent) {
-                    n_pool += other.task->n_tokens() - slot.task->hydra_n_root + n_headroom(*other.task);
+                if (other.task && other.task->hydra && other.task->is_child() && other.task->id_parent == id_hydra) {
+                    n_pool += other.task->n_tokens() - n_root + n_headroom(*other.task);
                 }
             }
             return (int32_t) std::min<int64_t>(n_pool, params_base.n_ctx_max);
@@ -8546,9 +8552,17 @@ private:
             return;
         }
 
-        // the pool of a unified cache also holds the other running slots (e.g. the heads of a hydra)
+        // the pool of a unified cache also holds the other running slots (e.g. the heads of a hydra). The heads of
+        // this slot's own hydra that wait for the root hold no cells yet, and the root's target counts their tails:
+        // without this exception a hydra root never shrank, and one long root kept every later hydra at its size
+        // (2026-12-03: 108,800 cells for 10k roots, a few hot store slots and ~3 tok/s less per head)
         for (const auto & other : slots) {
-            if (other.id != slot.id && other.is_processing()) {
+            if (other.id == slot.id || !other.is_processing()) {
+                continue;
+            }
+            const bool own_waiting_head = slot.task->hydra && other.task && other.task->id_parent == slot.task->id &&
+                    other.state == SLOT_STATE_WAIT_OTHER;
+            if (!own_waiting_head) {
                 return;
             }
         }
