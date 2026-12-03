@@ -7042,7 +7042,14 @@ private:
 
                         // grow ahead of prefill if this request needs more room than the
                         // current KV cache has, so it doesn't stall mid-generation later
-                        maybe_grow_for_request(slot);
+                        {
+                            std::string err;
+                            if (!maybe_grow_for_request(slot, err)) {
+                                send_error(slot, err, ERROR_TYPE_SERVER);
+                                slot.release();
+                                return;
+                            }
+                        }
 
                         if (!slot.can_split()) {
                             if (slot.task->n_tokens() > n_ubatch) {
@@ -8447,35 +8454,85 @@ private:
         return std::min(n_needed, params_base.n_ctx_max);
     }
 
-    // grow the KV cache once, right before prefill, to what this request is expected to use
-    void maybe_grow_for_request(const server_slot & slot) {
+    // grow the KV cache once, right before prefill, to what this request is expected to use. false: the request
+    // cannot run and err holds why (the caller sends it); a growth that only fails leaves the size check to the caller
+    bool maybe_grow_for_request(const server_slot & slot, std::string & err) {
         if (params_base.n_ctx_max == 0) {
-            return;
+            return true;
         }
 
         const int32_t n_ctx_cur = llama_n_ctx_seq(ctx_tgt);
         if (n_ctx_cur >= params_base.n_ctx_max) {
-            return; // already at the ceiling
+            return true; // already at the ceiling
         }
 
         const int32_t n_target = n_ctx_want_for_request(slot);
 
         if (n_target <= n_ctx_cur) {
-            return;
+            return true;
         }
 
         const int64_t t_start = ggml_time_us();
 
-        const int32_t ret = llama_set_n_ctx(ctx_tgt, (uint32_t) n_target);
-        if (ret == 0) {
+        // the target, then the MTP draft in lockstep (refresh_n_ctx). A draft that cannot follow takes the target
+        // back down, so the growth only counts when the target is still at the new size afterwards
+        const auto grow = [&]() {
+            if (llama_set_n_ctx(ctx_tgt, (uint32_t) n_target) != 0) {
+                return false;
+            }
             refresh_n_ctx();
+            return llama_n_ctx_seq(ctx_tgt) >= n_target;
+        };
 
+        bool grown = grow();
+
+        // The heads' recurrent state cells stay on the device from the last hydra, or from this hydra's launch, and
+        // hold nothing until a head starts its tail. On a 6 GB card they can be the margin a long root's growth is
+        // missing (2026-12-03: 5 cells held, the draft's compute buffers for a 106k root failed by 353 MiB, and the
+        // growth went through once the cells were down to 2). Give them back for the growth; take them again only
+        // for heads that are waiting
+        const uint32_t n_cells = llama_seq_cells(ctx_tgt);
+        if (!grown && n_cells > (uint32_t) params_base.n_parallel) {
+            bool heads_idle    = true; // no head holds a state
+            int  heads_waiting = 0;    // heads of this slot's hydra, launched but not started
+            for (const auto & other : slots) {
+                if (!other.is_head || !other.is_processing()) {
+                    continue;
+                }
+                if (other.task && other.task->id_parent == slot.task->id && other.state == SLOT_STATE_WAIT_OTHER) {
+                    heads_waiting++;
+                } else {
+                    heads_idle = false;
+                }
+            }
+
+            if (heads_idle) {
+                llama_seq_reserve(ctx_tgt, params_base.n_parallel);
+                grown = grow();
+
+                const bool cells_back = heads_waiting == 0 || llama_seq_reserve(ctx_tgt, n_cells);
+
+                SLT_WRN(slot, "growth to %d cells %s after giving back %u heads' state cells%s\n", n_target,
+                        grown ? "succeeded" : "failed again", n_cells - params_base.n_parallel,
+                        heads_waiting == 0 ? "" : cells_back ? ", took them back for the waiting heads" : ", could NOT take them back");
+
+                if (!cells_back) {
+                    err = string_format("hydra: not enough device memory for the states of %d heads at a context of %d "
+                            "tokens, send fewer heads", heads_waiting, llama_n_ctx_seq(ctx_tgt));
+                    return false;
+                }
+            }
+        }
+
+        if (grown) {
             SLT_INF(slot, "grew KV cache ahead of prefill: n_ctx %d -> %d in %.1f ms (prompt = %d tokens, n_predict = %d)\n",
                     n_ctx_cur, llama_n_ctx_seq(ctx_tgt), (ggml_time_us() - t_start) / 1e3, slot.task->n_tokens(), slot.task->params.n_predict);
         } else {
-            SLT_WRN(slot, "failed to grow KV cache ahead of prefill (ret = %d, target = %d) - request may hit the context limit\n",
-                    ret, n_target);
+            SLT_WRN(slot, "failed to grow KV cache ahead of prefill (n_ctx %d, target = %d) - request may hit the context limit\n",
+                    llama_n_ctx_seq(ctx_tgt), n_target);
         }
+
+        return true;
     }
 
     // hand KV cells back when a request needs far less room than the cache is holding -

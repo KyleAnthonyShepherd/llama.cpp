@@ -1381,6 +1381,28 @@ bool llama_context::memory_update(bool optimize) {
     return true;
 }
 
+// where the device memory is when a resize could not get what it wanted: without it a failure only names
+// the buffer that did not fit, not what holds the rest (2026-12-03, a 106k root on a 6 GB card)
+static void llama_log_vram_breakdown(const llama_context & ctx, const char * what, size_t hot_bytes, int hot_slots,
+        uint32_t n_seq_cells, size_t vram_free) {
+    size_t model = 0, context = 0, compute = 0, host_context = 0;
+
+    for (const auto & [buft, data] : ctx.memory_breakdown()) {
+        if (ggml_backend_buft_is_host(buft)) {
+            host_context += data.context;
+            continue;
+        }
+        model   += data.model;
+        context += data.context;
+        compute += data.compute;
+    }
+
+    LLAMA_LOG_WARN("%s: device memory: free %zu MiB | model %zu MiB, KV + state cells %zu MiB (%u state cells; "
+            "%zu MiB of cache in host memory), compute %zu MiB, expert hot store %zu MiB (%d slots)\n",
+            what, vram_free >> 20, model >> 20, context >> 20, n_seq_cells, host_context >> 20, compute >> 20,
+            hot_bytes >> 20, hot_slots);
+}
+
 int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
     n_ctx_new = GGML_PAD(n_ctx_new, 256);
 
@@ -1432,8 +1454,50 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
     // make room for the margin too
     const size_t kv_keep = kv_need > 0 ? kv_need + model.kv_spill_margin() : 0;
 
+    // The store that lends the VRAM: this context's own, or the target's for a draft context, as in set_n_ubatch().
+    // A draft has no store of its own, so its growth used to have nothing to give back when its compute buffers did
+    // not fit, and failed (2026-12-03, the MTP draft growing to a 106k root on a 6 GB card)
+    llama_context * store_ctx = expert_hotstore ? this : nullptr;
+    if (!store_ctx && ctx_sibling && ctx_sibling->expert_hotstore) {
+        store_ctx = ctx_sibling;
+    }
+
+    // the other context's reserved graph points into the store that was just re-slotted
+    const auto store_changed = [&](int hot_s_before) {
+        if (store_ctx != this && store_ctx->expert_hotstore->hot_s != hot_s_before) {
+            store_ctx->reserve_worst_case_graph();
+        }
+    };
+
+    const auto store_shrink = [&](size_t n_bytes) {
+        if (!store_ctx) {
+            return false;
+        }
+        const int hot_s_before = store_ctx->expert_hotstore->hot_s;
+        const bool res = store_ctx->shrink_expert_hotstore(n_bytes);
+        store_changed(hot_s_before);
+        return res;
+    };
+
+    const auto store_drop = [&](int n) {
+        if (!store_ctx) {
+            return false;
+        }
+        const int hot_s_before = store_ctx->expert_hotstore->hot_s;
+        const bool res = store_ctx->drop_expert_hotstore_slots(n);
+        store_changed(hot_s_before);
+        return res;
+    };
+
+    const auto log_vram = [&]() {
+        const auto * hs    = store_ctx ? store_ctx->expert_hotstore.get() : nullptr;
+        const int    hot_s = hs ? hs->hot_s : 0;
+        llama_log_vram_breakdown(*this, __func__, hs ? (size_t) hot_s * hs->bytes_per_slot_total() : 0, hot_s,
+                memory->seq_cells(), vram_free());
+    };
+
     if (kv_keep > 0) {
-        shrink_expert_hotstore(kv_keep);
+        store_shrink(kv_keep);
     }
 
     // kv_need is what the cache reports it will want, but the device does not always have
@@ -1463,7 +1527,7 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
         // called above, so that number has moved. One more measured drop usually lands on the
         // exact remainder. The blind ladder below is for when the number does not explain the
         // failure at all - fragmentation, or a sibling context mid-allocation.
-        if (i == 0 && shrink_expert_hotstore(kv_keep)) {
+        if (i == 0 && store_shrink(kv_keep)) {
             LLAMA_LOG_INFO("%s: retrying the resize to %u cells after a second measured drop\n",
                     __func__, n_ctx_seq_new);
             continue;
@@ -1471,7 +1535,7 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
 
         const int give = 1 << i;
 
-        if (i < 4 && drop_expert_hotstore_slots(give)) {
+        if (i < 4 && store_drop(give)) {
             dropped_blind += give;
             LLAMA_LOG_INFO("%s: retrying the resize to %u cells with %d fewer hot expert slots\n",
                     __func__, n_ctx_seq_new, give);
@@ -1489,6 +1553,7 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
         }
 
         LLAMA_LOG_WARN("%s: memory->resize(%u) failed (unsupported memory topology or allocation failure)\n", __func__, n_ctx_seq_new);
+        log_vram();
 
         ggml_backend_set_vram_strict(false);
 
@@ -1518,7 +1583,7 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
     size_t compute_need = is_grow ? compute_growth_bytes() : 0;
 
     if (compute_need > 0) {
-        shrink_expert_hotstore(compute_need + model.kv_spill_margin());
+        store_shrink(compute_need + model.kv_spill_margin());
     }
 
     // the compute buffers stage host KV layers for the GPU, so the first spill makes them
@@ -1547,7 +1612,7 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
         // only after paying for a re-plant, so a small first step is still worth having.
         const int give = 1 << i;
 
-        if (i < 4 && drop_expert_hotstore_slots(give)) {
+        if (i < 4 && store_drop(give)) {
             dropped_blind += give;
             continue;
         }
@@ -1572,15 +1637,32 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
 
         LLAMA_LOG_WARN("%s: could not reserve compute buffers at n_ctx = %u, rolling back to %u\n",
                 __func__, n_ctx_new, n_ctx_old);
+        log_vram();
 
         cparams.n_ctx     = n_ctx_old;
         cparams.n_ctx_seq = n_ctx_seq_old;
 
         ggml_backend_set_vram_strict(false);
 
-        if (!memory->resize(n_ctx_seq_old) || !reserve_worst_case_graph()) {
+        // the smaller size has to reserve, or the context is left without compute buffers: free what the
+        // growth would have freed (hot store slots, then the cache's device layers) before giving up
+        bool restored = memory->resize(n_ctx_seq_old);
+        for (int j = 0; restored && !reserve_worst_case_graph(); ++j) {
+            if (j < 4 && store_drop(1 << j)) {
+                dropped_blind += 1 << j;
+                continue;
+            }
+            if (memory->spill_layers()) {
+                LLAMA_LOG_INFO("%s: moved the KV cache to host memory to restore n_ctx = %u\n", __func__, n_ctx_old);
+                continue;
+            }
+            restored = false;
+        }
+
+        if (!restored) {
             LLAMA_LOG_ERROR("%s: could not restore n_ctx = %u - the context is no longer usable\n",
                     __func__, n_ctx_old);
+            log_vram();
         }
 
         return -2;
