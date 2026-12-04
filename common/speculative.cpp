@@ -2324,6 +2324,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
+            // a draft context takes no batch that mixes token and embedding entries (--mtmd-pack with token ids for
+            // the text between images): decode the runs of each kind one after the other, in batch order
+            const auto decode_runs = [&]() -> int32_t {
+                const int32_t n = batch.size();
+                for (int32_t i0 = 0; i0 < n; ) {
+                    const bool is_tok = batch.tokens[i0].id != LLAMA_TOKEN_NULL;
+                    int32_t i1 = i0 + 1;
+                    while (i1 < n && (batch.tokens[i1].id != LLAMA_TOKEN_NULL) == is_tok) {
+                        i1++;
+                    }
+                    const int32_t rc = i0 == 0 && i1 == n
+                        ? llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get())
+                        : llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(i0, i1 - i0));
+                    if (rc != 0) {
+                        return rc;
+                    }
+                    i0 = i1;
+                }
+                return 0;
+            };
+
             bool ok = true;
             for (int head = 0; head < n_mtp_layers; ++head) {
                 if (chain_heads) {
@@ -2337,7 +2358,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                const int32_t rc = decode_runs();
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);

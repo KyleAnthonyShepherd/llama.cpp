@@ -1693,8 +1693,9 @@ static size_t find_mtmd_run(const server_slot & slot, size_t idx, size_t n_max) 
 
 // encode the images in [idx, idx_end) with one round of making room, then decode the range, the text between the
 // images included, as one batch of embeddings. Text rows come from the token embedding table, so they are the same
-// rows the token path reads. returns 0 on success
-static int process_mtmd_run(const server_slot & slot, size_t idx, size_t idx_end, size_t vram_keep) {
+// rows the token path reads. text_ids: the text goes in as token ids instead, in a batch that mixes them with the
+// image embeddings, for models whose input needs the ids (the n-gram table of qwen4exp). returns 0 on success
+static int process_mtmd_run(const server_slot & slot, size_t idx, size_t idx_end, size_t vram_keep, bool text_ids) {
     mtmd_context * mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const llama_model * model = llama_get_model(slot.ctx_tgt);
@@ -1812,7 +1813,7 @@ static int process_mtmd_run(const server_slot & slot, size_t idx, size_t idx_end
         ic++;
     }
 
-    if (!text.empty()) {
+    if (!text.empty() && !text_ids) {
         std::vector<float> rows(text.size() * n_embd);
         if (!llama_model_get_tok_embd_rows_inp(model, text.data(), (int32_t) text.size(), rows.data())) {
             SLT_ERR(slot, "%s", "failed to read the token embeddings for the text of a media run\n");
@@ -1823,8 +1824,19 @@ static int process_mtmd_run(const server_slot & slot, size_t idx, size_t idx_end
         }
     }
 
+    std::vector<llama_token> row_tok(n, LLAMA_TOKEN_NULL);
+    if (text_ids) {
+        for (size_t k = 0; k < text.size(); k++) {
+            row_tok[text_rows[k]] = text[k];
+        }
+    }
+
     common_batch batch(slot.ctx_tgt);
     for (size_t k = 0; k < n; k++) {
+        if (row_tok[k] != LLAMA_TOKEN_NULL) {
+            batch.add(row_tok[k], pos[k], slot.id, false);
+            continue;
+        }
         llama_pos pk[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
         for (size_t j = 0; j < n_pos_per_embd; j++) {
             pk[j] = pos[j*n + k];
@@ -1857,8 +1869,8 @@ static int process_mtmd_run(const server_slot & slot, size_t idx, size_t idx_end
 // room, one encode per image, then one decode of the embeddings of all heads, each row with its head's sequence and
 // positions. A batch of several sequences splits into ubatches with an equal number of tokens per sequence, so heads
 // with images of the same size fill each ubatch, and the expert upload of a large ubatch is paid once for all of
-// them. returns 0 on success
-static int process_mtmd_group(const std::vector<const server_slot *> & heads, size_t vram_keep) {
+// them. text_ids: see process_mtmd_run(). returns 0 on success
+static int process_mtmd_group(const std::vector<const server_slot *> & heads, size_t vram_keep, bool text_ids) {
     GGML_ASSERT(!heads.empty());
 
     const server_slot & slot0 = *heads[0];
@@ -1948,6 +1960,7 @@ static int process_mtmd_group(const std::vector<const server_slot *> & heads, si
         std::vector<float>         embd(n * n_embd);
         std::vector<llama_pos>     pos(n * n_pos_per_embd);
         std::vector<llama_seq_id>  seq(n);
+        std::vector<llama_token>   row_tok(n, LLAMA_TOKEN_NULL);
 
         size_t row = 0;
         for (size_t ih = h0; ih < h1; ih++) {
@@ -1955,13 +1968,15 @@ static int process_mtmd_group(const std::vector<const server_slot *> & heads, si
             const size_t row0 = row;
             llama_pos p = h.prompt.tokens.pos_next();
 
-            // the text before the image, as rows of the token embedding table
+            // the text before the image, as rows of the token embedding table (or as token ids, see text_ids)
             if (n_text[ih] > 0) {
                 std::vector<llama_token> text(n_text[ih]);
                 for (size_t k = 0; k < n_text[ih]; k++) {
                     text[k] = h.task->tokens[h.prompt.n_tokens() + k];
                 }
-                if (!llama_model_get_tok_embd_rows_inp(model, text.data(), (int32_t) text.size(), embd.data() + row*n_embd)) {
+                if (text_ids) {
+                    std::copy(text.begin(), text.end(), row_tok.begin() + row);
+                } else if (!llama_model_get_tok_embd_rows_inp(model, text.data(), (int32_t) text.size(), embd.data() + row*n_embd)) {
                     SLT_ERR(h, "%s", "failed to read the token embeddings for the text before an image\n");
                     return -1;
                 }
@@ -2006,6 +2021,10 @@ static int process_mtmd_group(const std::vector<const server_slot *> & heads, si
 
         common_batch batch(ctx);
         for (size_t k = 0; k < n; k++) {
+            if (row_tok[k] != LLAMA_TOKEN_NULL) {
+                batch.add(row_tok[k], pos[k], seq[k], false);
+                continue;
+            }
             llama_pos pk[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
             for (size_t j = 0; j < n_pos_per_embd; j++) {
                 pk[j] = pos[j*n + k];
@@ -2212,6 +2231,9 @@ private:
 
     // --mtmd-pack, and the model can give its token embeddings as rows
     bool mtmd_pack = false;
+
+    // --mtmd-pack sends the text between the images as token ids, in a batch mixed with the image embeddings
+    bool mtmd_pack_ids = false;
 
     int64_t t_last_load_progress_ms = 0;
 
@@ -2513,10 +2535,14 @@ private:
                 char arch[64] = {};
                 llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
                 static const std::set<std::string> plain_embd = { "qwen2vl", "qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "inkling2", "inkling2_loop" };
+                // models whose input reads the token ids too (qwen4exp: the n-gram table hashes the last tokens), and
+                // that take a batch mixing token ids and embeddings
+                static const std::set<std::string> mixed_ids = { "qwen4exp" };
 
                 const llama_token tok = 0;
                 std::vector<float> row(llama_model_n_embd_inp(model_tgt));
-                mtmd_pack = plain_embd.count(arch) > 0 && llama_model_get_tok_embd_rows_inp(model_tgt, &tok, 1, row.data());
+                mtmd_pack_ids = mixed_ids.count(arch) > 0;
+                mtmd_pack = mtmd_pack_ids || (plain_embd.count(arch) > 0 && llama_model_get_tok_embd_rows_inp(model_tgt, &tok, 1, row.data()));
                 if (!mtmd_pack) {
                     SRV_WRN("--mtmd-pack is off: not supported for architecture '%s'\n", arch);
                 }
@@ -7483,7 +7509,7 @@ private:
 
                                 int32_t res = 0;
                                 queue_tasks.yield_to_queue([&]() {
-                                    res = process_mtmd_group(group, (size_t) params_base.kv_spill_margin * 1024 * 1024);
+                                    res = process_mtmd_group(group, (size_t) params_base.kv_spill_margin * 1024 * 1024, mtmd_pack_ids);
                                 });
 
                                 if (res != 0) {
@@ -7541,7 +7567,7 @@ private:
                             if (idx_end > cur_token_idx) {
                                 int32_t res = 0;
                                 queue_tasks.yield_to_queue([&]() {
-                                    res = process_mtmd_run(slot, cur_token_idx, idx_end, (size_t) params_base.kv_spill_margin * 1024 * 1024);
+                                    res = process_mtmd_run(slot, cur_token_idx, idx_end, (size_t) params_base.kv_spill_margin * 1024 * 1024, mtmd_pack_ids);
                                 });
 
                                 if (res != 0) {
