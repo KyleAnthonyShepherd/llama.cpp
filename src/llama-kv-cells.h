@@ -416,6 +416,27 @@ public:
         return ext[(--it)->second].tok;
     }
 
+    // the token d cells before the first of the n_same last cells of sequence seq_id at position p, in (pos, cell) order
+    // a ubatch that starts inside an image has its first n_same rows at the image's one position p, after the image
+    // rows of earlier ubatches at the same p: stepping back by position would skip all of those
+    // return LLAMA_TOKEN_NULL if there is no such cell
+    llama_token seq_pos_tok_before(llama_seq_id seq_id, llama_pos p, uint32_t n_same, uint32_t d) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        const auto & sp = seq_pos[seq_id];
+
+        auto it = sp.upper_bound({ p, std::numeric_limits<uint32_t>::max() });
+        for (uint32_t k = 0; k < n_same + d; ++k) {
+            if (it == sp.begin()) {
+                return LLAMA_TOKEN_NULL;
+            }
+            --it;
+        }
+
+        return ext[it->second].tok;
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
