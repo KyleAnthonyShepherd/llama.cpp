@@ -1563,6 +1563,8 @@ struct ggml_backend_cuda_context {
     // flags of the device-side launch (devlaunch.cuh) in mapped pinned memory: one per slot, 64 bytes apart, then an error word
     unsigned int * dl_flags     = nullptr;
     unsigned int * dl_flags_dev = nullptr;
+    // set after device launch ran out of device memory: no more device-launch graphs for this context
+    bool dl_off = false;
 
 #ifdef USE_CUDA_GRAPH
     // Map from graph key (first node and its shape) to cuda_graph - allows multiple graphs per context

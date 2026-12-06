@@ -7568,11 +7568,20 @@ static volatile unsigned int * ggml_cuda_devlaunch_err(ggml_backend_cuda_context
     return ctx->dl_flags + GGML_CUDA_DL_SLOTS * GGML_CUDA_DL_STRIDE;
 }
 
+// out of device memory: make no more device-launch graphs in this context. On Linux the driver can crash in the next
+// cudaGraphInstantiateWithFlags(DeviceLaunch) after such a failure, and each of these graphs takes VRAM anyway
+static void ggml_cuda_devlaunch_oom(ggml_backend_cuda_context * ctx, cudaError_t err) {
+    if (err == cudaErrorMemoryAllocation && !ctx->dl_off) {
+        ctx->dl_off = true;
+        GGML_LOG_WARN("%s: out of device memory, using host launches from now on\n", __func__);
+    }
+}
+
 // true if the GPU can launch this graph itself: it was captured as one CUDA graph under the same id and is warm
 static bool ggml_backend_cuda_devlaunch_ready(ggml_backend_t backend, ggml_cgraph * cgraph) {
 #if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-    if (!ggml_cuda_devlaunch_enabled() || cgraph->uid == 0 || cgraph->n_nodes == 0 || !ggml_cuda_devlaunch_flags(ctx)) {
+    if (!ggml_cuda_devlaunch_enabled() || ctx->dl_off || cgraph->uid == 0 || cgraph->n_nodes == 0 || !ggml_cuda_devlaunch_flags(ctx)) {
         return false;
     }
     if (*ggml_cuda_devlaunch_err(ctx) != 0) {
@@ -7602,6 +7611,7 @@ static bool ggml_backend_cuda_devlaunch_ready(ggml_backend_t backend, ggml_cgrap
                 graph->dl_exec = nullptr;
             }
             graph->dl_failed = true;
+            ggml_cuda_devlaunch_oom(ctx, err);
             return false;
         }
     }
@@ -7666,6 +7676,7 @@ static bool ggml_backend_cuda_devlaunch_queue(ggml_backend_t backend, ggml_cgrap
                 graph->dl_launcher = nullptr;
             }
             graph->dl_failed = true;
+            ggml_cuda_devlaunch_oom(ctx, e);
             return false;
         }
         graph->dl_copies = copies;
