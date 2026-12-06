@@ -1,3 +1,4 @@
+import { getImageSavedPath } from './file-intake';
 import { convertPDFToImage, convertPDFToText } from './pdf-processing';
 import { isSvgMimeType, svgBase64UrlToPngDataURL } from './svg-to-png';
 import { isLikelyTextFile, readFileAsText } from './text-files';
@@ -71,6 +72,7 @@ export async function parseFilesToMessageExtras(
 				extras.push({
 					base64Url,
 					name: file.name,
+					savedPath: await getImageSavedPath(file.id),
 					size: file.size,
 					type: AttachmentType.IMAGE
 				});

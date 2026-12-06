@@ -20,3 +20,6 @@ export const FILE_INTAKE_FONT_SEPARATOR = ' | ';
 
 // first line of the note the model gets in place of the file content
 export const FILE_INTAKE_NOTE_PREFIX = 'This file was saved to disk at: ';
+
+// text the model gets before an attached image that is also saved on disk
+export const IMAGE_SAVED_NOTE_PREFIX = 'The next image is also saved on disk at: ';

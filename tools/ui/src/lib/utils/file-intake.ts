@@ -151,6 +151,39 @@ export async function saveFileThroughIntake(file: File): Promise<string> {
 	return `${FILE_INTAKE_NOTE_PREFIX}${path}\nIts content is not included in this message. Use the available tools with that path to read or edit it.`;
 }
 
+// image saves in flight, by attachment id: the save runs in the background so the thumbnail shows at once
+const imageSaves = new Map<string, Promise<string | null>>();
+
+/** Start saving an attached image on the server; the attachment does not wait for it. */
+export function startImageSave(id: string, file: File): void {
+	imageSaves.set(id, saveImageThroughIntake(file));
+}
+
+/** Path of an attached image saved by startImageSave, waiting for the save if it still runs. */
+export async function getImageSavedPath(id: string): Promise<string | undefined> {
+	return (await imageSaves.get(id)) ?? undefined;
+}
+
+/**
+ * Also save an attached image on the server, so tools can work on the file the model sees.
+ * The image itself still goes to the model. Returns the saved path, or null when no intake tool takes it.
+ */
+async function saveImageThroughIntake(file: File): Promise<string | null> {
+	if (!toolsStore.fileIntakeTool || !toolsStore.fileIntakePattern?.test(file.name)) return null;
+
+	try {
+		const note = await saveFileThroughIntake(file);
+
+		return getSavedFilePath(note);
+	} catch (err) {
+		const reason = err instanceof Error ? err.message : String(err);
+
+		toast.warning(`"${file.name}" is attached, but could not be saved for tools: ${reason}`);
+
+		return null;
+	}
+}
+
 /** Path of the file on the server, if this attachment text is a file intake note. */
 export function getSavedFilePath(note: string | undefined): string | null {
 	if (!note?.startsWith(FILE_INTAKE_NOTE_PREFIX)) return null;

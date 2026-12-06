@@ -14,6 +14,7 @@ import {
 	API_STREAM,
 	CONTROL_ACTION,
 	HEADERS,
+	IMAGE_SAVED_NOTE_PREFIX,
 	LEGACY_AGENTIC_REGEX,
 	SETTINGS_KEYS,
 	SSE_DATA_PREFIX,
@@ -141,8 +142,24 @@ export class ChatService {
 	): Promise<ApiChatMessageData> {
 		// Handle tool result messages (role: 'tool')
 		if (message.role === MessageRole.TOOL && message.toolCallId) {
+			// same parts the agentic loop sent when the tool ran, so the prompt cache still matches
+			const parts: ApiChatMessageContentPart[] = [
+				{ text: message.content, type: ContentPartType.TEXT }
+			];
+
+			for (const extra of message.extra ?? []) {
+				if (extra.type === AttachmentType.IMAGE) {
+					parts.push({ image_url: { url: extra.base64Url }, type: ContentPartType.IMAGE_URL });
+				} else if (extra.type === AttachmentType.AUDIO) {
+					parts.push({
+						input_audio: { data: extra.base64Data, format: getAudioInputFormat(extra.mimeType) },
+						type: ContentPartType.INPUT_AUDIO
+					});
+				}
+			}
+
 			return {
-				content: message.content,
+				content: parts.length === 1 ? message.content : parts,
 				role: MessageRole.TOOL,
 				tool_call_id: message.toolCallId
 			};
@@ -216,6 +233,13 @@ export class ChatService {
 			// Caps the resolution and bakes the jpeg exif orientation in one pass,
 			// untouched images pass through as is
 			const base64Url = await capImageDataURLSize(image.base64Url, maxImageResolution);
+
+			if (image.savedPath) {
+				contentParts.push({
+					text: `${IMAGE_SAVED_NOTE_PREFIX}${image.savedPath}`,
+					type: ContentPartType.TEXT
+				});
+			}
 
 			contentParts.push({
 				image_url: { url: base64Url },

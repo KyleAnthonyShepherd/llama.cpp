@@ -1,4 +1,4 @@
-import { isFileIntakeCandidate, saveFileThroughIntake } from './file-intake';
+import { isFileIntakeCandidate, saveFileThroughIntake, startImageSave } from './file-intake';
 import { isServerDecodableAudio } from './audio-format';
 import { convertToWav, createAudioFile } from './audio-recording';
 import { heicFileToJpegDataURL, isHeicMimeType } from './heic-to-jpeg';
@@ -71,7 +71,9 @@ export async function processFilesToChatUploaded(
 		};
 
 		try {
-			if (isFileIntakeCandidate(file.name)) {
+			const isImage = getFileTypeCategory(file.type) === FileTypeCategory.IMAGE;
+
+			if (!isImage && isFileIntakeCandidate(file.name)) {
 				try {
 					const textContent = await saveFileThroughIntake(file);
 
@@ -91,7 +93,7 @@ export async function processFilesToChatUploaded(
 				continue;
 			}
 
-			if (getFileTypeCategory(file.type) === FileTypeCategory.IMAGE) {
+			if (isImage) {
 				let preview = await readFileAsDataURL(file);
 
 				// Normalize SVG and WebP to PNG, and HEIC to compressed JPEG, in previews
@@ -117,6 +119,7 @@ export async function processFilesToChatUploaded(
 					}
 				}
 
+				startImageSave(id, file);
 				results.push({ ...base, preview });
 			} else if (getFileTypeCategory(file.type) === FileTypeCategory.PDF) {
 				// Extract text content from PDF for preview

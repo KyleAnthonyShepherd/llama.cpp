@@ -52,6 +52,7 @@ export interface DatabaseMessageExtraImageFile {
 	name: string;
 	size?: number;
 	base64Url: string;
+	savedPath?: string;
 }
 
 /**
