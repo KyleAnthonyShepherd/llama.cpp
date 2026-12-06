@@ -2301,8 +2301,10 @@ int32_t llama_context::refit_expert_hotstore(bool reserve) {
     // that fills to the brim here has to give slots straight back on the next growth, and every
     // one of those round trips costs a full re-plant from host - far more than the slot or two
     // held back. The growth step is the caller's to pick, so this waits for the first one to
-    // measure it rather than guessing at the size.
-    const size_t vram_reserve = 16ull*1024ull*1024ull + ctx_grow_need + model.vram_reserve;
+    // measure it rather than guessing at the size. The margin is the one a growing KV cache keeps (--kv-spill-margin,
+    // includes model.vram_reserve): on Linux a store filled to within a few MiB leaves no room for the CUDA graphs
+    // and pool blocks of the first decode after an image encode, and the driver fails hard instead of paging
+    const size_t vram_reserve = std::max<size_t>(16ull*1024ull*1024ull, model.kv_spill_margin()) + ctx_grow_need;
 
     have = have > vram_reserve ? have - vram_reserve : 0;
 
