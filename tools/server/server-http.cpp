@@ -6,6 +6,7 @@
 
 #include <cpp-httplib/httplib.h>
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include <memory>
@@ -16,6 +17,16 @@
 //
 // HTTP implementation using cpp-httplib
 //
+
+// set by server_http_context::stop(). A handler still waiting for results then stops at its next poll: after a Ctrl+C
+// the task loop sends no more results, and httplib takes ~30 s to report the closed connection
+static std::atomic<bool> g_http_stopping{false};
+
+static std::function<bool()> stopping_or_closed(std::function<bool()> closed) {
+    return [closed = std::move(closed)]() {
+        return g_http_stopping.load(std::memory_order_relaxed) || closed();
+    };
+}
 
 class server_http_context::Impl {
 public:
@@ -547,6 +558,7 @@ bool server_http_context::start() {
 }
 
 void server_http_context::stop() const {
+    g_http_stopping.store(true, std::memory_order_relaxed);
     for (const auto & srv : pimpl->servers) {
         if (srv) {
             srv->stop();
@@ -683,7 +695,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
-            req.is_connection_closed
+            stopping_or_closed(req.is_connection_closed)
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -734,7 +746,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
             build_query_string(req),
             body,
             std::move(files),
-            req.is_connection_closed
+            stopping_or_closed(req.is_connection_closed)
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
@@ -786,7 +798,7 @@ void server_http_context::ws(const std::string & path, const server_http_context
             build_query_string(req),
             req.body,
             {},
-            should_stop
+            stopping_or_closed(should_stop)
         };
         handler(request, conn);
     };
@@ -805,7 +817,7 @@ void server_http_context::del(const std::string & path, const server_http_contex
             build_query_string(req),
             req.body,
             {},
-            req.is_connection_closed
+            stopping_or_closed(req.is_connection_closed)
         });
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);

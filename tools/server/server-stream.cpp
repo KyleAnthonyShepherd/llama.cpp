@@ -338,7 +338,8 @@ void stream_session_manager::stop_gc() {
             gc_thread.join();
         }
     }
-    // finalize all live sessions so no reader ever hangs
+    // finalize all live sessions so no reader ever hangs, and cancel them so their producers stop too: the server is
+    // shutting down, no result comes for a generation that is still running
     std::vector<stream_session_ptr> snapshot;
     {
         std::unique_lock<std::shared_mutex> lock(map_mu);
@@ -349,6 +350,7 @@ void stream_session_manager::stop_gc() {
         sessions.clear();
     }
     for (auto & s : snapshot) {
+        s->cancel();
         s->finalize();
     }
 }

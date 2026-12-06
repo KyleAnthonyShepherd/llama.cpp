@@ -89,6 +89,14 @@ namespace {
         int64_t up_us    = 0; // time and size of the last job's uploads
         size_t  up_bytes = 0;
 
+        // fetch_worker_free() joins the thread. When the process exits without it (Ctrl+Break, a closed console, a
+        // second Ctrl+C), ExitProcess has already killed the thread: a joinable std::thread here would call terminate()
+        ~fetch_worker() {
+            if (th.joinable()) {
+                th.detach();
+            }
+        }
+
         void run() {
             for (;;) {
                 std::vector<fetch_copy> cur;
