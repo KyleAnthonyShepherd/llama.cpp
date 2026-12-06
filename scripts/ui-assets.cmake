@@ -444,6 +444,10 @@ function(hf_download version out_var out_resolved)
     if(NOT "${version}" STREQUAL "")
         list(APPEND candidates "${version}")
     endif()
+    # fork: a fork build number names no upstream release, and "latest" is the chunked SvelteKit 3 UI (#32463) that
+    # this script rejects. b12174 is the upstream release of the last sync, the single bundle UI that tools/ui builds.
+    # Move it with the next upstream sync
+    list(APPEND candidates "b12174")
     list(APPEND candidates "latest")
 
     foreach(resolved ${candidates})

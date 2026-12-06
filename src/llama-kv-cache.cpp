@@ -3933,8 +3933,8 @@ uint32_t llama_kv_cache_context::get_n_kv_banded(std::vector<int32_t> * order, b
         }
         if (order && reserve_gather) {
             order->resize(n_kv);
-            for (uint32_t i = 0; i < n_kv; ++i) {
-                (*order)[i] = (int32_t) i;
+            for (int32_t i = 0; i < n_kv; ++i) {
+                (*order)[i] = i;
             }
         }
         return n_kv;
@@ -3953,7 +3953,7 @@ uint32_t llama_kv_cache_context::get_n_kv_banded(std::vector<int32_t> * order, b
 
     const uint32_t n = kv->get_n_kv_pos_sorted(sinfos[i_cur], ubatches[i_cur], *order);
     for (const int32_t c : *order) {
-        if (c < 0 || (uint32_t) c >= n_kv) {
+        if (c < 0 || c >= n_kv) {
             order->clear();
             return 0;
         }

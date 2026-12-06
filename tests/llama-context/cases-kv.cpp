@@ -829,6 +829,15 @@ struct case_grow : ctx_test {
         return "a KV cache grown by llama_decode decodes like one made at the larger size";
     }
 
+    std::string skip_reason(model_run & mr) const override {
+        // the encoder (and a diffusion model's non-causal pass) takes the whole input in one ubatch, larger than the n_ubatch below
+        if (llama_model_has_encoder(mr.model) || llama_model_is_diffusion(mr.model)) {
+            return "encoder or diffusion model";
+        }
+        // a recurrent model has no KV cache to grow
+        return llama_model_is_recurrent(mr.model) ? "recurrent model" : "";
+    }
+
     case_result run(model_run & mr) const override {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
 
@@ -846,6 +855,15 @@ struct case_grow : ctx_test {
             cparams.kv_unified = true;
             return init_ctx(mr.model, cparams, mr.fill);
         };
+
+        // some memory types cannot resize (e.g. the DSA cache): llama_set_n_ctx() says so on a context of its own
+        {
+            llama_context_ptr probe = make(n_small, n_big);
+            CTX_REQUIRE(probe != nullptr, "failed to init the probe context");
+            if (llama_set_n_ctx(probe.get(), n_big) == -2) {
+                return case_result::skip("the memory module does not resize");
+            }
+        }
 
         llama_context_ptr ctx_grow_ptr = make(n_small, n_big);
         llama_context_ptr ctx_ref_ptr  = make(n_big, 0);

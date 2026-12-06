@@ -7538,7 +7538,7 @@ private:
                                 n_max = std::min(n_max, (size_t) std::max(0, n_ctx_limit - (int32_t) cur_token_idx));
                             }
                             const size_t idx_end = find_mtmd_run(slot, cur_token_idx, n_max);
-                            if (idx_end > cur_token_idx) {
+                            if (idx_end > (size_t) cur_token_idx) {
                                 int32_t res = 0;
                                 queue_tasks.yield_to_queue([&]() {
                                     res = process_mtmd_run(slot, cur_token_idx, idx_end, (size_t) params_base.kv_spill_margin * 1024 * 1024);
@@ -8487,7 +8487,7 @@ private:
                 return false;
             }
             refresh_n_ctx();
-            return llama_n_ctx_seq(ctx_tgt) >= n_target;
+            return (int64_t) llama_n_ctx_seq(ctx_tgt) >= n_target;
         };
 
         bool grown = grow();

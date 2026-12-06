@@ -5774,6 +5774,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I'm thinking")
             .expect_content("Hello, world!\nWhat's up?")
             .expect_reconstruction()
+            .run();
+
         const std::string answer_schema = R"({"type":"object","properties":{"answer":{"type":"integer"}},"required":["answer"]})";
 
         tst.test("I'm\nthinking</think>{\"answer\":42}")
