@@ -533,6 +533,13 @@ struct case_seq_reserve : ctx_test {
         llama_context * ctx_ref = ctx_ref_ptr.get();
         CTX_REQUIRE(ctx_dyn != nullptr && ctx_ref != nullptr, "failed to init the contexts");
 
+        if (llama_seq_cells(ctx_ref) == 0) {
+            return case_result::skip("the memory has no per-sequence state cells");
+        }
+
+        // a memory without rollback snapshots still grows, forks and shrinks: only the pending rollback is left out
+        const bool rollback = llama_n_rs_seq(ctx_dyn) >= n_rollback && llama_n_rs_seq(ctx_ref) >= n_rollback;
+
         CTX_REQUIRE(llama_seq_cells(ctx_dyn) == 1 && llama_seq_cells(ctx_ref) == n_seqs,
                 "state cells " + std::to_string(llama_seq_cells(ctx_dyn)) + " / " + std::to_string(llama_seq_cells(ctx_ref)));
 
@@ -563,10 +570,13 @@ struct case_seq_reserve : ctx_test {
         // still pending when the cells grow
         for (llama_context * ctx : { ctx_dyn, ctx_ref }) {
             CTX_REQUIRE(decode_gen(ctx, n_vocab, 0, 0, (llama_pos) n_prompt/2) &&
-                        decode_gen(ctx, n_vocab, 0, (llama_pos) n_prompt/2, (llama_pos) n_prompt), "prompt decode failed");
+                        decode_gen(ctx, n_vocab, 0, (llama_pos) n_prompt/2, rollback ? (llama_pos) n_prompt : p0),
+                    "prompt decode failed");
         }
-        CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx_dyn), 0, p0, -1) &&
-                    llama_memory_seq_rm(llama_get_memory(ctx_ref), 0, p0, -1), "rollback refused");
+        if (rollback) {
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx_dyn), 0, p0, -1) &&
+                        llama_memory_seq_rm(llama_get_memory(ctx_ref), 0, p0, -1), "rollback refused");
+        }
         CTX_REQUIRE(llama_seq_reserve(ctx_dyn, n_seqs) && llama_seq_cells(ctx_dyn) == n_seqs, "growth failed");
 
         // fork seq 1 from seq 0, then both go on in one batch
