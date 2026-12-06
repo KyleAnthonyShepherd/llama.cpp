@@ -2902,12 +2902,22 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     std::vector<uint32_t> ord; // index among the ubatch tokens of the same seq
     std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idx;
 
+    // per seq: how many of its first tokens in the ubatch share the position of the first one
+    std::unordered_map<llama_seq_id, uint32_t> seq_n_same;
+
     if (by_order) {
         ord.resize(n_tokens);
         for (uint32_t i = 0; i < n_tokens; ++i) {
             auto & v = seq_idx[ubatch.seq_id[i][0]];
             ord[i] = v.size();
             v.push_back(i);
+        }
+        for (const auto & [seq_id, v] : seq_idx) {
+            uint32_t n_same = 0;
+            while (n_same < v.size() && ubatch.pos[v[n_same]] == ubatch.pos[v[0]]) {
+                n_same++;
+            }
+            seq_n_same[seq_id] = n_same;
         }
     }
 
@@ -2923,8 +2933,14 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
             if (by_order) {
                 const auto & v = seq_idx[seq_id];
                 const int64_t k = (int64_t) ord[i] - d;
-                // k >= 0: an earlier token of this very ubatch; k < 0: before the chunk
-                p = k >= 0 ? ubatch.pos[v[k]] : ubatch.pos[v[0]] + (llama_pos) k;
+                if (k < 0) {
+                    // before the ubatch: step back in cell order from its first token, not by position, so a
+                    // ubatch that starts inside an image gets the image rows before it
+                    res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_before(seq_id, ubatch.pos[v[0]], seq_n_same[seq_id], (uint32_t) -k);
+                    continue;
+                }
+                // an earlier token of this very ubatch
+                p = ubatch.pos[v[k]];
             } else {
                 p = ubatch.pos[i] - d;
             }

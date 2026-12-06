@@ -250,6 +250,43 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+bool llama_memory_hybrid_idx::resize(uint32_t n_new) {
+    const uint32_t n_old = get_mem_attn()->get_size();
+
+    if (!llama_memory_hybrid::resize(n_new)) {
+        return false;
+    }
+
+    if (mem_idx && !mem_idx->resize(n_new)) {
+        // cell j must stay one token in both caches: put the attention cache back
+        if (!llama_memory_hybrid::resize(n_old)) {
+            GGML_ABORT("%s: indexer cache resize failed and the attention cache cannot go back to %u cells", __func__, n_old);
+        }
+        return false;
+    }
+
+    return true;
+}
+
+size_t llama_memory_hybrid_idx::resize_peak_bytes(uint32_t n_new) const {
+    // the indexer resize runs after the attention cache has grown, so add its peak on top
+    return llama_memory_hybrid::resize_peak_bytes(n_new) + (mem_idx ? mem_idx->resize_peak_bytes(n_new) : 0);
+}
+
+bool llama_memory_hybrid_idx::spill_layers() {
+    const bool attn = llama_memory_hybrid::spill_layers();
+    const bool idx  = mem_idx && mem_idx->spill_layers();
+
+    return attn || idx;
+}
+
+bool llama_memory_hybrid_idx::unspill_layers(bool force) {
+    const bool attn = llama_memory_hybrid::unspill_layers(force);
+    const bool idx  = mem_idx && mem_idx->unspill_layers(force);
+
+    return attn || idx;
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
