@@ -627,3 +627,314 @@ cpu6/59, 16 host KV layers (pinned), 16.5k filled, `llama-completion -n 64 --ign
 4. `llama-bench` tg128 / pp512 at the fitter's choice, then +/-1 block, `-ub 128/256/512`.
 5. Same with the C hybrid file, once it exists.
 6. Watch `nvidia-smi -q -d PERFORMANCE` during tg for thermal / power slowdown.
+
+## 18. Ternary-Bonsai-2.5-27B, and the PrismML kernels we do not have (2026-11-30)
+
+Files: `prism-ml/Ternary-Bonsai-2.5-27B-GGUF` (PTQ1_0-mtp, PQ2_0-mtp, mmproj-Q8_0) in HF_HOME. Harness and raw results: `I:\Kyle_Shepherd\toolbag\bench\bonsai25` (`bench.py`, `matrix1/2.out`, `kernels.txt`). Hybrids: `I:\Kyle_Shepherd\models\bonsai\Bonsai-2.5-27B-mtp-cpuNpq2.gguf`, N = 4-10. Reference build: detached worktree `I:\Kyle_Shepherd\opt-llama-prism` (prismml/prism 43f31f400, same flags as build-cuda). master and build-cuda were not changed.
+
+### 18.1 What changed in the model
+
+Same arch, 64 blocks, Hadamard fold and PTQ1_0 / PQ2_0 formats, so it loads on our build with no code change and answers correctly. New: one MTP block (blk.64, Q4_0, 228 MiB). **`-ngl` is now `66 - N`** (it was `65 - N`), because the MTP block counts as a layer. Without `--spec-type draft-mtp` the block is not loaded. Only two easy chat questions were checked, not quality.
+
+### 18.2 Kernels, ours vs PrismML (this laptop, `test-backend-ops perf`)
+
+GPU, means of 2 runs per build (ABBA). PQ2_0 is equal in both builds (control):
+
+| PTQ1_0 m x k | n=1 ours / theirs | n=2 | n=4 |
+|---|---|---|---|
+| 10240 x 5120 | 60 / 54 us | 102 / 57 | 176 / 73 |
+| 17408 x 5120 | 101 / 90 | 172 / 96 | 298 / 121 |
+| 5120 x 17408 | 93 / 91 | 150 / 105 | 264 / 161 |
+
+Cause: the planar activation layout and 2D kernel in `mmvq-ptq1_0.cuh` (5244ceade1, 668256445 for sm_86). It replaces our section 6 work.
+
+CPU, one pass per build (test-backend-ops printed some cases more than once):
+
+| 17408 x 5120 | n=1 ours / theirs | n=2 | n=4 |
+|---|---|---|---|
+| PTQ1_0 | 15029 / 934-1035 us | 27131 / 1840-1900 | 52631 / 3571-3672 |
+| PQ2_0 | 742 / 707-713 | 1482 / ~800 | 2791 / 1743-1810 |
+
+Causes: AVX-512 VNNI PTQ1_0 dot (30bc022181), and a PQ2_0 tile in `llamafile/sgemm.cpp` that unpacks a row once for all columns. Our 4-row kernel (section 7) does one column at a time, and wins nothing over theirs at n=1.
+
+### 18.3 Whole model (`-c 4096`, q8_0 KV, `-ub 128 -t 6 -np 1`, 300 tokens, the cpu5 ours row 400)
+
+t/s, range over greedy and sampled. Runs were sequential, not interleaved, and the laptop drifts by about 10% (our cpu4 gave 20.5-20.9, then 18.3-19.9), so only large gaps count.
+
+| build and layout | code | prose |
+|---|---|---|
+| Bonsai 2, ours, cpu5 hybrid (400 tokens) | 17.7-17.9 | 17.3-17.4 |
+| 2.5, ours, cpu5 / cpu4 hybrid | 16.9-17.1 / 19.4-20.9 | 16.8-17.1 / 18.3-20.8 |
+| 2.5, theirs, cpu5 / cpu4 hybrid | 18.2-20.0 / 21.9 | 18.3-18.4 / 21.3-21.4 |
+| **2.5, theirs, stock PTQ1_0 file, `-ngl 62`** | 20.6-20.8 | 20.2-20.5 |
+| 2.5, theirs, stock PTQ1_0 file, `-ngl 61` | 17.0-17.1 | 17.0-17.1 |
+| MTP n_max 1, cpu10 hybrid, ours | 12.4-13.5 | 10.7-10.8 |
+| MTP n_max 1, cpu10 hybrid, theirs | 19.4-20.0 | 15.0-16.2 |
+| MTP n_max 1, cpu9 hybrid, theirs | 19.8-21.6 | 14.8 |
+| MTP n_max 1, cpu7 hybrid, `-ot blk\.64\.=CPU`, theirs | 20.6-20.9 | 17.3-18.3 |
+| MTP n_max 1, stock file, `-ngl 56`, theirs | 10.0-11.7 | 10.3-10.7 |
+
+- **The stock file works with their CPU kernel**: at 4 CPU blocks it is about 5% slower than the hybrid. It falls behind with more CPU blocks, and most with MTP, because PTQ1_0 has no multi-column CPU kernel.
+- **MTP does not pay here yet.** Acceptance is good (code 0.84-0.89, prose 0.56-0.68), but MTP needs about 425 MiB: head 228, one extra copy of the recurrent state 150 per draft token, KV and compute about 48. That puts 3-6 more blocks on the CPU. Best MTP is about equal to no MTP on code and slower on prose. Head on the CPU plus their kernels is the best trade found.
+- Out of memory in the PrismML build: n_max 2 at cpu10, cpu8 with the head on the GPU, cpu6 with the head on the CPU. Not tried: n_max 2 at a looser split, our kernels plus theirs together, MTP with context growth, vision, long context beyond 8.3k, quality.
+
+### 18.4 Context growth
+
+The "different model file per context size" scheme is section 11.1. It was rejected, not built. Section 13 (KV spill in one process) is what runs. Retested on 2.5: our build, cpu6, `-ngl 60 -c 4096 --ctx-max 32768`, 8259-token prompt. The cache grew 4096 -> 8448 cells with 1/16 layers in host memory in the 3 runs with resize logs. Decode was 15.4 (32 tokens), 14.7 and 14.6 t/s (128 tokens). **One more run fell to 3.4 t/s (293 ms/token).** It had no resize log. The figure matches the section 13 cliff (310 ms/token, compute buffers in system memory), but the cause was not proven. `--kv-cpu-layers 16` (static, `-c 32768`) gave 10.9 t/s. So the spill margin is not always enough.
+
+With their PTQ1_0 CPU kernel, L3 (section 11.2) gets simpler: the mapped PTQ1_0 file is itself the host copy of every block, so no second file, no PQ2_0 set and no repack step. Evicting a block means using the mapped tensor; taking it back means uploading it. It still needs per-layer VRAM buffers and a graph switch, and rounding still differs between CPU and GPU (11.1 item 6).
+
+### 18.5 Other ideas, from the web and PrismML commits (not measured here)
+
+- 872dab5ef6: PTQ1_0 MMQ scales once per 128-block, +3.6% prefill (RTX 4070). 3aed882793: `ncols2 = 2` flash attention at GQA 6, +7% prefill at 32k and +15% at 98k (RTX 4070). Neither is bit-identical.
+- `LLAMA_MTP_PREFILL_LEAN=1` (05648dc1e1): overlaps the MTP catch-up with the next prompt batch. Only matters if MTP is used.
+- KV below q8_0 (`pq2_0m`, q5_1, q4_0 with `--kv-mean-center`) is what most 8-10 GB users run. q4_0 is already rejected on quality, so it would need a quality test first.
+- ATSInfer (arXiv 2607.10183v2, RTX 3060 6 GB + i7-11800H, close to this laptop): tensor-level placement by measured ms saved per MiB, with a cost for each CPU/GPU switch, and weight copies overlapped with compute. Up to 3.29x decode over llama.cpp, but the dense-only numbers were not readable. The placement idea is a cheap `-ot` experiment; its gain for about 5 CPU blocks is unknown.
+- FairyFuse (arXiv 2604.20913): masked AVX-512 add/sub. Different weight format and a 48-core Xeon, and its 29.6x is against a 1-thread FP32 baseline. Not worth porting.
+
+### 18.6 Recommended order
+
+1. Port the two CPU pieces (PTQ1_0 AVX-512 dot, PQ2_0 `sgemm` tile). Small and isolated. They make the single stock file usable and cut the cost of extra columns on PQ2_0 CPU blocks.
+2. Port the planar PTQ1_0 GPU kernel for sm_86. It is large (about 900 lines plus the activation layout) and arrived in a 60-file commit, so port the kernel only, not the commit. It replaces section 6.
+3. Retest MTP with both, head on the CPU, n_max 1.
+4. Find the intermittent growth cliff (log free VRAM and where the compute buffers land), then decide on single-file L3.
+
+## 19. Kernels ported, and weight streaming (2026-11-30, branch `bonsai25-kernels`)
+
+Worktree `I:\Kyle_Shepherd\opt-llama-bonsai25`, off master a5a1c0cb5, **not committed**. `build-cuda` there is the final build. This replaces 18.6 items 1-3. The numbers below come from runs that `guard.py` marked clean, unless noted. Another agent's kernel tests overlapped the first full-model runs; those results are in `bench/bonsai25/contaminated-2026-11-30` and are not used. The section 18 runs had no guard, so the 3.4 t/s growth run in 18.4 may also have been another process.
+
+### 19.1 Kernels
+
+- **CPU PTQ1_0**: AVX-512 and AVX2 dot from 30bc022181, plus a 4-row x 1-4 column AVX-512 kernel (ours) that decodes the weights once for all columns.
+- **CPU PQ2_0**: our 4-row kernel now takes 1-4 columns. PrismML's fast path for widths that are a multiple of 256 (all the widths we timed) uses Q8_K activations (one scale per 256 values instead of 32), so the 18.2 speeds are not at equal precision. It was not ported; both kernels stay on Q8_0.
+- **GPU PTQ1_0**: PrismML's dedicated planar 2D kernel (`mmvq-ptq1_0.cuh`), without its L2 prefetch and batch-invariant mode, for plain 2D matmuls of up to 5 columns on Turing and newer. Planar activations hold an exact integer sum, block_q8_1 holds d*sum, so one check selects both the layout and the kernel. Only sm_86 was built and measured: the 1660 Ti server is untested.
+- **GPU PTQ1_0 prefill**: bdc23b56b (branch-free MMQ tile loader, Ampere tile sizes).
+
+us, 17408 x 5120 unless noted, best of 2 (GPU) or 3 (CPU) interleaved rounds:
+
+| kernel | columns | before | now |
+|---|---|---|---|
+| CPU PTQ1_0 | 1 / 2 / 4 | 14632 / 26879 / 53172 | 722 / 1039 / 2024 |
+| CPU PQ2_0 | 2 / 4 | 1481 / 2866 | 1053 / 1775 |
+| GPU PTQ1_0 | 1 / 2 / 4 | 98 / 168 / 291 | 89 / 94 / 119 |
+| GPU PTQ1_0, 4096 x 14336 | 5 / 8 / 512 | 192 / 401 / 4349 | 127 / 155 / 2269 |
+
+The 8 and 512 column rows are MMQ. At 8 columns the planar kernel took 236 us against 155 for MMQ (no guard on that test), so the limit of 5 is our own measurement; 6 and 7 were not compared. CPU PTQ1_0 is now as fast as PQ2_0: **no more hybrid files, use the stock PTQ1_0 file at any `-ngl`**.
+
+### 19.2 `--stream-weights N` (from ATSInfer, arXiv 2607.10183v2)
+
+For dense models the paper hides weight uploads behind compute. Its latency model adds up the op times: the CPU and GPU do not compute at the same time, and no op is split. Of its parts, only overlapped uploads are built here. Its placement solver, per-step schedule and load-aware re-planning are not: N is fixed at load and the layers are evenly spaced.
+
+- N `ffn_down` weights of evenly spaced GPU layers go to pinned host memory, also with mmap. They get `GGML_TENSOR_FLAG_STREAM`, so their matmul runs on the GPU at every batch size. ffn_down because a split between gate and up breaks their fusion.
+- They use the `-epf` slots (2 x 18.6 MiB, second CUDA stream), now also for `MUL_MAT`. Their Hadamard tensors stay in VRAM. Each weight adds one graph split.
+- The first weight of the next graph is uploaded at the end of the current one: +4% (27.6 against 26.5 t/s, ABBA, 2 of 4 runs flagged for the Claude app, +4.9% on the clean pair).
+- One GPU only. Without prefetch or with `--no-op-offload` the weights are computed on the CPU (the `--no-op-offload` case was run and works).
+
+Full model, stock file, `-c 4096`, q8_0 KV, `-ub 128 -t 6 -np 1`, 300 tokens, t/s over code and prose, greedy and sampled:
+
+| layout | t/s |
+|---|---|
+| no streaming, `-ngl 62`, 4 runs | 20.1-22.1 |
+| **`-ngl 66 --stream-weights 20`, final upload scheme** | **27.0-28.2** |
+| `-ngl 65 --stream-weights 16`, before early upload | 27.0-27.2 |
+| `-ngl 66 --stream-weights 24`, before early upload | 23.6-24.2 |
+| MTP n_max 1, no streaming, head on the CPU, `-ngl 59` | 17.2-20.2 code, 15.2-16.9 prose |
+| MTP n_max 1, streaming, 3 layouts | 24.1-24.6 code, 20.3-22.3 prose |
+
+PCIe is the limit now (20 weights = 372 MiB = ~32 ms of ~36 ms per token): use the smallest N that fits. **MTP still loses**, because its VRAM means more weights to stream. Out of memory: MTP 1 with the head on the CPU at `-ngl 66` and 32 weights, MTP 2 at `-ngl 66` and 40.
+
+```
+llama-server -m Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf -ngl 66 --stream-weights 20 -fa on -c 4096 -ctk q8_0 -ctv q8_0 -b 512 -ub 128 -t 6 -np 1
+```
+
+### 19.3 Context growth: streaming loses once the KV cache spills
+
+`-c 4096 --ctx-max 32768`, 8259-token prompt, 128 tokens, 2 runs each:
+
+| layout | short prompts | at 8.3k |
+|---|---|---|
+| `-ngl 60` (6 CPU blocks), no streaming | 15.8-18.0 | **15.8-16.0**, 1/16 KV layers in host memory |
+| `-ngl 66 --stream-weights 28` | 19.5-20.0 | **10.2-12.2**, 16/16 KV layers in host memory |
+
+The cache first grew on the GPU with ~180 MiB free. About 0.3 s later all 16 layers moved to host memory, so KV and weights then both used PCIe. The logs do not say what triggered the move; the likely cause is the compute buffer reserve of section 13. None of these 4 runs showed the 3.4 t/s cliff. Prefill at 8.3k is 344-379 t/s, against 185-214 in the four section 18 growth runs: the same layout without streaming, on the old kernels.
+
+### 19.4 Checks
+
+- Greedy output (120 tokens, one prompt, `-ngl 61`) is byte-identical with 0, 4 and 18 streamed weights. This was not compared with the old kernels: the GPU kernel adds in another order, so it can differ in rounding.
+- `test-backend-ops` MUL_MAT, MUL_MAT_ID and MUL_MAT_VEC_FUSION on CUDA0 and CPU: all pass, with new PTQ1_0 / PQ2_0 cases at K = 5120 and 17408, 1-8 and 64 columns, 131 rows, and the fused gate. `test-quantize-fns` passes.
+- Not done: the full ctest suite, perplexity / KLD, vision, AVX2-only and Turing builds, prompts beyond 8.3k. MoE with `-epf`: see 19.6.
+
+### 19.5 Next
+
+1. Make streaming and growth work together: pick N together with the KV size, or stream more weights as the cache grows instead of spilling the KV cache. That needs weights that can move at run time (L3, section 11.2; the mapped stock file is already the host copy).
+2. Compute on the CPU and GPU at the same time (row split of one matmul): neither this nor ATSInfer does it. It needs a sync per split op, and with no CPU blocks left at short context there is little CPU time to win back. It only makes sense where CPU blocks remain, so measure first.
+3. Before merging: the KLD check, the server build, and 35B speed on an idle machine (19.6).
+
+### 19.6 Qwen 35B check (2026-11-30)
+
+`qwen35.sh` / `qwen35.py`, UD-Q4_K_S, old = master (`build-lease`), new = this branch.
+
+- **Output**: `-ehs 0 -cmoe`, no MTP, `-ub 4096 -epf 2`, greedy. The 7505-token prompt (96 tokens) and the code prompt (300 tokens) are byte-identical. Both builds allocate the same 2 x 144 MiB prefetch slots. No CUDA errors or asserts in any log.
+- **Speed is not settled**. Usual flags but no mmproj or loop guard (MTP, hot store, `-ubg 512`), old / new / new / old: prompt 907 / 975 / 1033 / 1023 t/s, code 32.6 / 36.1 / 32.1 / 32.4 t/s. No sign of a slowdown there. In the exact runs code was 28.5 (old, clean) against 25.0 t/s (new, flagged). The last five of the six runs, all the speed runs included, overlapped six Claude Code processes that used one core each, from about 15:42. Repeat on an idle machine.
+- With MTP and the hot store the output differs between runs of one build too, so those runs only show that this path works, not that it is exact.
+
+### 19.7 How far from the limit (estimates, except where marked measured)
+
+- No part of the model is freed and replaced. The resident weights stay in VRAM. Two 18.6 MiB slots take turns, and the same N weights are uploaded again for every token. The layers are not tuned: N is set by hand and they are evenly spaced from the layer count alone (N = 20: 1, 4, 8, 11, ... 59, 62). Speeds are never measured at startup. One upload takes ~1.6 ms, and the GPU takes ~1.5 ms for the ~3.2 layers between two streamed ones. The streamed weights are spread over the model, so PCIe limits the whole token, not its end. To stream only the last blocks behind all the earlier compute, the buffer would have to hold them all, which saves nothing.
+- Free window: GPU time with all 64 blocks on the GPU is ~29-31 ms (25.8 ms measured with 52 blocks, section 6, scaled and with the new kernels), so PCIe at 12 GB/s can hide ~350 MB. That is about 4 blocks, and N = 20 (390 MB) already uses it. At 4k we are at ~36 ms, so at most ~20% is left.
+- Beyond the window, a block (85 MB) costs ~7 ms over PCIe, or ~4-5.5 ms on the CPU (from `-ngl` steps, with drift). So the CPU is the better place for it. **CPU blocks and uploads do not overlap today** (checked in the code): `-ngl` puts the CPU blocks first, the first streamed weight is already in its slot from the end of the last graph, and the second upload starts only after the first streamed matmul is launched. So PCIe is mostly idle during the CPU blocks. To overlap them, spread the CPU work between the streamed layers, one tensor at a time (for example some `ffn_down` on the CPU with `-ot`: ~19.5 MB, ~1 ms, against ~1.6 ms per upload). This adds syncs and activation copies. With two slots at most one or two uploads can be ahead. Tested in 19.8.
+- The CPU kernel is not at 40 GB/s. PTQ1_0 is ~27 GB/s in test-backend-ops (19.5 MB in 722 us, measured). That matrix fits in the 24 MB L3, so this is compute speed, not DRAM speed. From the block cost above it is ~15-21 GB/s in the model, with the block's other CPU work included.
+- PCIe uploads also read DRAM (~12 GB/s), so both paths share the ~40 GB/s working figure. A firm DRAM limit was not measured. With N = 20 and no CPU blocks the average is ~11 GB/s (390 MB per ~36 ms). The 27 + 12 = 39 GB/s sum (or 15-21 + 12 = 27-33 with the in-model figure) only counts while both paths run at once. At 40 GB/s, DRAM limits a token of ~30 ms only above ~1.2 GB read per token. At 8.3k it is ~0.56 GB. The KV adds ~35 MB per 1k tokens, so the crossover is roughly 27k, later if the GPU time grows with the context. While the GPU computes, most of the DRAM bandwidth is idle: only a row split (CPU and GPU on the same op) could use it, at the cost of syncs.
+- (Superseded by 19.8: 31 weights, ~604 MB, were streamed, not 560 MB. Measured: 53 ms all streamed, 52.6 ms with 2 CPU blocks first.) 8.3k is not at the limit. Best measured before 19.8: 62-63 ms (`-ngl 60`). Keeping the KV on the GPU leaves ~560 MB off the GPU (slots included): ~47 ms if all of it is streamed, ~42 ms with 2 CPU blocks first (10 ms, then ~32 ms of streaming, no overlap), if the GPU time does not grow much with the context.
+
+### 19.8 CPU work spread between the streamed layers (2026-11-30)
+
+`spread.py`, `spread.out`, `spread2.out` in `bench/bonsai25`. S+C = S streamed `ffn_down` weights plus C other `ffn_down` matmuls on the CPU (`-ot`), spread between them, `-ngl 66`. Each one takes 18.6 MiB out of VRAM either way, so configs with the same total free the same weight VRAM (0+20 also has no slots). No code change. All 8.3k runs and all six first-round 4k runs are clean in guard.py.
+
+4k (`-c 4096`, total 20, ms/token over 4 prompts): **20+0 35-36 (2 runs)**, 16+4 37, 12+8 40, 8+12 42-45, 0+20 51-53. **No gain at 4k.** An extra 18+2 run (36.7-37.0) was flagged (search indexer), and its 20+0 reference overlapped another llama-server, so neither is used.
+
+8.3k (`-c 8960`, the whole KV on the GPU, total 31, 8259-token prompt, 128 tokens):
+
+| config | long prompt, ms per run | mean | short prompts, mean |
+|---|---|---|---|
+| **23+8** | 48.7, 50.8 | **49.8 (20.1 t/s)** | 47.5 |
+| 25+6 | 49.4, 51.4, 51.4 | 50.7 | 48.2 |
+| 21+10 | 48.9, 51.1, 54.4 | 51.5 | 47.3 |
+| `-ngl 64` (2 CPU blocks first), 23 streamed | 52.6 | 52.6 | 52.2 |
+| 17+14 | 53.0 | 53.0 | 48.4 |
+| 31+0 (streaming only) | 53.0, 53.3 | 53.1 | 53.2 |
+| `-ngl 59` (7 CPU blocks first, no streaming) | 70.2 | 70.2 | 67.5 |
+
+- The best mixes are ~3-6% faster than streaming only on the long prompt and ~10% on the short ones. 23+8, 25+6 and 21+10 are within noise of each other. 31+0 and the two CPU-blocks-first rows only ran in round 1. The second round was ~2 ms slower on the two mixes that ran in both, so the long-prompt gain may be understated.
+- The fixed `-c 8960` layout, with the KV on the GPU, gives most of the gain: 31+0 is at 53 ms, against 62-63 ms for growth with `-ngl 60` and 82-98 ms for growth with 28 streamed weights (19.3). 23+8 is ~25% faster in t/s than the 16 t/s of 19.3. They are different layouts: 19.3 grew from 4k.
+- The optimum is where the balance estimate puts it. Uploads at 1.6 ms each and compute at ~30 ms GPU + ~1.1 ms per CPU matmul (0+20 at 4k: 52 - 30 = 22 ms for 20): 31+0 = 50 / 30, 25+6 = 41 / 37, 23+8 = 37 / 39, 21+10 = 34 / 41, 17+14 = 28 / 45 (uploads / compute, ms). This fits overlap, but it does not prove it: no timeline was recorded.
+- 23+8 is still ~8-12 ms above the 39 ms that perfect overlap would give. Not profiled. Likely causes: syncs and activation copies at each CPU matmul, the GPU time growing with the context, and **the scheduler keeps only one upload ahead, whatever the number of slots** (the next upload is issued after the launch of the current streamed matmul), so PCIe can go idle while the host waits for a CPU matmul. This also means that `-epf 3` (19.2, 22 weights) did not look further ahead.
+
+8.3k layout, 23+8 (the KV stays on the GPU: use it with a fixed `-c`, not `--ctx-max`):
+
+```
+llama-server -m Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf -ngl 66 --stream-weights 23 -ot 'blk\.(3|11|19|27|35|44|52|60)\.ffn_down\.weight=CPU' -fa on -c 8960 -ctk q8_0 -ctv q8_0 -b 512 -ub 128 -t 6 -np 1
+```
+
+Next: upload up to (slots - 1) weights ahead and profile one 23+8 token with nsys. Each extra slot takes 18.6 MiB, so one more tensor leaves VRAM (~1.1-1.6 ms). Then derive S and C at load from the VRAM and the measured upload, GPU and CPU times.
+
+### 19.9 Deeper upload lookahead and kernel copies: built, measured, dropped (2026-11-30)
+
+All the runs of 19.9 - 19.11 that went through guard.py were flagged. In all of them one foreign Claude process used one core (pid 40852, started 16:02). Every arm of a comparison had that load. Other flags are named where they apply.
+
+- **Deeper lookahead**: queue each upload as soon as the split that last read its slot is launched (the upload waits on the GPU), so two uploads are queued with two slots. Output identical (`lookcheck.py`), but slower in every layout: 8.3k 23+8 48.4 -> 58.5 ms, 31+0 55.1 -> 56.3, 4k 20+0 36.3 -> 38.8 (2 runs per arm, mirrored order).
+- **Why, part 1 (measured, `copytrace.py`, nsys)**: the weight uploads and the small copies share one copy engine, as ATSInfer says. The small uploads (median 20 KiB, 5 us each, 19 per token at 23+8) waited 2.1 ms per token before and 11.7 ms with the deeper queue. The token got 10.0 ms longer.
+- **Kernel copies** for small uploads, and for downloads up to 2 MiB (the fork already had them up to 256 KiB), remove that wait: 58.5 -> 51.5 ms with the deeper queue. With one upload ahead they change nothing that can be measured (4k, 8.3k, 16K, 32K). Deeper + kernel copies is still 1-3 ms slower than one upload ahead. The rest is not explained.
+- Both were removed. Copy of the lookahead: `bench/bonsai25/ggml-backend.deep-lookahead.cpp`.
+- Where a 23+8 token goes (`idle.py`, one upload ahead + kernel copies, `-c 4096`, nsys): 45.5 ms = GPU and uploads both busy 23.5, only GPU 5.3, only uploads 13.6 (the GPU waits for the CPU or for an upload), neither 3.1. GPU work 28.8 ms, uploads 37.1 ms. The totals are balanced (28.8 + 8 CPU matmuls = ~37.6). The ~8 ms above that are waits at single steps.
+
+### 19.10 16K and 32K: keep the KV in VRAM (2026-11-30)
+
+`big.py`, fixed `-c`, long prompt, 128 tokens. S+C as in 19.8, +F = layers of those C with the whole FFN (gate and up too) on the CPU. All 16 runs fit.
+
+| `-c 16896`, 15804 tokens | ms | | `-c 32768`, 31159 tokens | ms |
+|---|---|---|---|---|
+| **31+16** (2 runs) | 57.3, 60.2 | | **40+24+8** (2 runs) | 103.5, 105.1 |
+| 23+24 | 67.6 | | 32+32+8 | 104.5 |
+| 39+8 | 71.0 | | KV in host memory, 22+0 | 145.2 |
+| KV in host memory, 17+0 | 89.5 | | KV in host memory, 14+8 | 146.7 |
+| KV in host memory, 10+8 | 94.8 | | KV in host memory, 6 CPU blocks, no streaming | 167.6 |
+| KV in host memory, 6 CPU blocks, no streaming | 115.3 | | | |
+| 12 CPU blocks first, no streaming | 117.3 | | | |
+
+- Moving weights out beats moving the KV out: 2.0x at 16K and 1.6x at 32K against the KV in host memory with 6 CPU blocks.
+- But not for an empty cache. At `-c 32768` a short prompt takes ~95-98 ms with 40+24+8 (the weights are out for nothing) and 44 ms with the KV in host memory and 22+0. So the cache has to grow with the fill.
+- **The balance formula** (T tensors out, u ms per upload, c ms per CPU matmul, G ms GPU work): `C = (T*u - G)/(u + c)`. With u 1.63, c 1.1 and G ~30 ms it gives ~1 of 20 at 4k (best measured 0), 7.5 of 31 at 8.3k (best 8) and 17 of 47 at 16K (best of three: 16; 8 off in either direction costs 9-12 ms). At 32K (~80 out, ~35 on the CPU) the two mixes were equal, and ~25 ms slower than the formula's time.
+
+### 19.11 `--stream-weights auto` (2026-11-30)
+
+`src/llama-weight-tier.{h,cpp}`, the dense counterpart of the hot store. It is opt-in, and `--stream-weights N` still works.
+
+- **Weights**: the 64 ffn_down, plus the gate and up of 16 layers (with those the whole FFN goes to the CPU), 96 in all. All have a copy in pinned host memory (~1.8 GiB). The context puts as many as fit into VRAM.
+- **Order out of VRAM**: bit-reversed layer numbers, so those that are out are spread over the model for every count, and no resident weight has to move.
+- **VRAM**: CUDA rounds each allocation up to 2 MiB. One weight alone wastes ~1.4-1.6 MiB (~60 MiB for 44 weights, `granularity.py`), so they are allocated in threes (0.2 MiB wasted), with at most one smaller group. 288 MiB stay free.
+- **Split**: u, c and G are measured at context creation with the real weights: uploads, 8 different weights in one graph on the CPU (larger than the L3) plus 0.25 ms for the round trip, and 65 against 1 GPU matmuls, scaled to the weight bytes that the GPU reads (+12%). Measured: u 1.60-1.66, c 0.89-1.23, G 26.6-26.7 ms (nsys 28.8). The 0.25 ms and the 12% are set by hand. The formula is applied again whenever the number of weights out changes.
+- **Hooks**: `shrink_expert_hotstore`, `drop_expert_hotstore_slots`, `refit_expert_hotstore` and `free_expert_hotstore_bytes` work on the weights when there is no hot store. So KV growth, compute buffers and the draft context use it without new growth code. The KV goes to host memory only when no weight is left to move out (not reached in the tests).
+- **Shrink**: ggml-alloc never makes the compute buffers smaller. After a shrink from 31k the weights came back 10-12 short of the start. Now a shrink frees the CUDA scratch pool and makes a new scheduler before the weights come back (64 back of 69 at the start).
+
+`auto.py`: one server, `-c 4096 --ctx-max 40960`, greedy, 160 tokens per request, ms per token. base = `-ngl 60 --ctx-max`, the old way (1 run). auto2 and auto3 were built before the shrink fix.
+
+| step | base | auto2 | auto3 | auto4 | auto5 |
+|---|---|---|---|---|---|
+| short | 63.5 | 44.8 | 41.8 | 46.0 | 44.5 |
+| 3.4k | 65.2 | 45.7 | 43.1 | 47.1 | 45.9 |
+| 8.3k | 66.3 | 59.2 | 55.3 | 55.1 | 60.7 |
+| 15.8k | 119.3 | 72.4 | 69.8 | 71.5 | 85.3 |
+| 31k | 164.6 | 116.2 | **158.7** | 119.6 | **160.7** |
+| short again | 65.6 | 52.5 | 51.5 | 48.8 | 46.2 |
+
+- auto is faster than base in all steps of all four runs. The KV stayed in VRAM (0/16 layers in host memory) up to 31488 cells. base moved it all out from 15.8k. A grow took 120-420 ms.
+- **Not explained: 31k took 116-120 ms in two runs and 159-161 ms in two.** Both slow runs had 43+41 (10 whole-FFN layers), the fast ones 41+45 and 45+39. The simple timing model in `layout.py` gives all three the same time (~102 ms). In auto5 the 8.3k and 15.8k (31+23) steps were slow too, and Firefox was flagged once. So it can be the split or the load on the machine. Next: force one exact split and repeat it on an idle machine. Until then the margin stays at 288 MiB. auto uses ~100 MiB less VRAM than the hand-tuned runs, so a smaller margin could keep ~5 more weights in VRAM.
+- Against the hand-tuned layouts: 36 ms (4k), 48-51 (8.3k), 58.8 (16K) and 104 (32K). Other programs held 220-310 MiB of VRAM at the start of the auto runs, against ~120-240 in the hand-tuned ones. With the larger margin this leaves more weights out of VRAM (25-29 instead of 20 at 4k). A first auto run while PrusaSlicer used the GPU and 1.7 cores (auto1: 506 MiB in use, 40 weights out at 4k) is not used here.
+
+**Checks** (final build):
+- `tiercheck.py`: 5 greedy requests (short, 3.4k, 8.2k, short, 8.2k), auto with `LLAMA_DEBUG_WEIGHT_TIER_NO_CPU=1`, against a fixed `--stream-weights 64`. All 5 texts are byte-identical while the weights move at each growth and shrink. Before the shrink fix it passed too. Without the switch, CPU matmuls can round differently, so auto is not compared bit for bit.
+- `lookcheck.py`: all 9 runs identical (fixed N of 1-30, 2-4 slots, 23+8). Its "old / new lookahead" arms are the same code now.
+- Not run on the final build: `test-backend-ops` (the CUDA and CPU kernels did not change since 19.4), the 35B (its hot store path has new `if (weight_tier)` checks, and 19.6 was before this), MTP with auto, the 1660 Ti, KLD. Vision with auto: 19.13.
+
+### 19.12 Next
+
+1. Find the 31k cause: force exact splits (a debug override of S and C), repeat each on an idle machine, then take an nsys trace of a slow one. Then try a smaller margin.
+2. Split the waits at single steps (19.9, ~8 ms at 23+8): the GPU idles while the CPU works on a matmul. Splitting its rows between the CPU and the GPU would use that time.
+3. Before merging: the 35B with `-epf` again, MTP with auto, KLD, the server build.
+
+### 19.13 Vision with `--stream-weights auto` (2026-11-30)
+
+`vision.py`: one server (`-c 4096 --ctx-max 40960`), Ternary-Bonsai-2.5-27B-mmproj-Q8_0 (600 MiB of weights). Text, a 640x488 photo (329 prompt tokens), text, a 1500x1500 drawing (2235), text, 8.3k of text + the photo, text, and text after 4 s idle. 120 tokens per reply, thinking off, NVML used memory sampled at up to 20 Hz (the whole card). `none` = the same server without mmproj, with text prompts of about the same length instead of the images (322 and 2040 tokens). Every run was flagged for Claude process 40852 (one core), none5 also for Firefox. Other programs held 405-497 MiB of the card before each server started.
+
+**What was wrong**
+- `llama_expert_hotstore_free_bytes()` returned -1 for the weights, so `vram_step_aside::restore()` did not put them back after the encode. They came back before the reply, but only after the image tokens were processed (6.4 s at the big image). Now it and the refit return the number of weights in VRAM.
+- It took 192 MiB more than the encode asked for. Now exactly what is asked.
+- After the first image 3-4 weights (66 -> 62) stayed out for good: less than the 288 MiB margin was free by then (the CUDA scratch had grown), and the refit wanted the whole margin back. Replies after it took 50-54 ms per token. Now the weights go back to the number before the encode as long as 192 MiB stay free. Growth and shrink clear that number, and so does every refit.
+- With the projector in VRAM (the defaults): first an abort at load (no VRAM left for it). With room made for its size + 128 MiB it started, but its 331 MiB compute buffer still did not fit. The load only logged that, and the server died at the first image. It was also slow: 37 weights in VRAM, 70 ms per token. **Now `--stream-weights auto` turns on `--mmproj-weights-host` and `--mmproj-compute-lazy` itself, and logs it.** This also overrides `--no-mmproj-weights-host` and `--no-mmproj-compute-lazy`. Not fixed: the same crash is still possible without auto, when VRAM is tight and the projector stays in VRAM.
+
+**After the fixes** (none4, none5 / lazy4, lazy5 with both options on the command line / res3 without them, on the final build):
+
+| reply after | none, ms per token | with mmproj | res3 |
+|---|---|---|---|
+| text 1 (no image yet) | 43.8, 45.3 | 46.7, 45.1 | 44.6 |
+| small image | 44.8, 44.8 | 47.1, 46.0 | 45.4 |
+| text 2 | 44.4, 45.0 | 46.3, 46.2 | 44.6 |
+| big image | 44.4, 46.0 | 47.3, 46.0 | 46.6 |
+| text 3 | 43.3, 44.8 | 46.9, 45.7 | 44.7 |
+| 8.3k + image | 55.2, 60.5 | 57.5, 57.6 | 54.2 |
+| text 4 | 55.4, 47.5 | 46.5, 46.5 | 47.0 |
+| after 4 s idle | 53.7, 46.4 | 48.7, 48.7 | 47.0 |
+
+- **The projector takes no measurable VRAM while the model generates.** Used memory during the replies: none 5827-5920 MiB, lazy4/5 5854-5908, res3 5852-5918. One exception: 5959 during the reply to the big image in res3 (it fell back to 5918 in the next step, cause not known). In res3 all 69 weights are in VRAM before the first image and after the first two. With the long prompt it is 57 before and after that image.
+- **An encode borrows VRAM for a moment.** Photo: 63 MiB used, 4 weights out (69 -> 65) and back, encode 0.26 s, restore 19 ms. Big image: 437 MiB used, 23 weights out (69 -> 46) and back, 1.44 s, restore 66 ms. Peak of the card during an image request: 5986-5993 MiB. That is above the ~5.95 GB that section 12 gives as the practical ceiling, but no slow replies followed. The KV cache did not move in any run.
+- The replies about the photo named the New York Times and its date, and the reply about the drawing counted 12 boxes with the right labels.
+- `tiercheck.py` passes after the changes of the weight code. The server change that turns on the two options came after it and does not touch that code.
+- Not tested: several images in one request, `--mtmd-pack`, MTP with images, images with the KV at 16k+, the 1660 Ti server.
+
+### 19.14 Geocrawler pages, and the driver's refusal line (2026-12-02)
+
+**The driver started refusing VRAM.** After a reboot on 2026-12-01 (Kyle had stutters and the iGPU at 100% the evening before), cudaMalloc returns "out of memory" while NVML still shows ~350-380 MiB free. Before, the same server went to 5.99 GB of the card without errors (19.13). The process budget that the driver reports (cudaMemGetInfo) is no help: it read 1076 MiB at load, then 0 while ~340 MiB more was still granted. It binds now because other programs hold little of the card (70-220 MiB against 400-500 before the reboot). Effect in the first runs: the weight tier and the clip warmup and compute buffers failed, image encodes ran on the CPU (9-12 s each), and the tier tried again at every step (886 failures in one vision run).
+
+**Fix** (`ggml-cuda.cu`): `ggml_cuda_device_malloc` notes every out-of-memory. If the card had more free than was asked, it keeps `free - size` back from then on: `ggml_cuda_free_vram` returns NVML free minus that, and logs it once ("keeping 320 MiB free from now on"). Using the driver's budget figure instead cut the weights to 38 (59 ms per token). With the learned line: `vision.py` probe3 has 2 refusals, both at load, all encodes on the GPU, correct answers, 47-48 ms per token after images (45-47 in 19.13). 75 weights fit at load (39.5 ms), then 56-59 after the first image, since the 288 MiB margin now sits on top of the learned line. Not done: a smaller margin when the line is known.
+
+**Geocrawler** (`toolbag/tests/hydra`, `bon_geo.sh` / `srvbon.sh`): the 7 geoui pages (4 boring logs, 3 lab sheets), seeds 1 and 2, thinking on with budget 1500 and off. Server: PTQ1_0-mtp file, MTP off, `-ngl 66 --stream-weights auto -c 4096 --ctx-max 262144`, q8_0 KV, `-b 512 -ub 128 -t 6`, the Q8_0 mmproj (auto turns on host weights + lazy compute). Guard: only the server itself and Defender (1 core, 4 samples). All 28 replies were complete JSON; no reflections or resumes. 14.3 t/s generation on average (2.3k tokens per reply), prompt 154 t/s on average.
+
+Cells right (boring logs / lab sheets / all) and seconds per page, against the runs in PLAN-gemma4-26b.md section 6:
+
+| model | thinking | boring | lab | all | s per page |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B | on, 1500 | 98.0 | 98.5 | 98.2 | 94 |
+| Qwen3.6-35B-A3B | off | 94.5 | 99.4 | 96.6 | 44 |
+| **Ternary-Bonsai-2.5-27B** | on, 1500 | 94.9 | 99.0 | **96.7** | 212 |
+| **Ternary-Bonsai-2.5-27B** | off | 94.7 | 97.2 | **95.7** | 127 |
+| Inkling 2 Mini | on, 1500 | 97.0 | 97.5 | 97.2 | 225 (page 04 skipped) |
+| Inkling 2 Mini | off | 85.2 | 86.0 | 85.6 | 137 |
+| Gemma 4 26B-A4B | on, 1500 | 84.4 | 90.0 | 86.8 | 63 |
+| Gemma 4 26B-A4B | off | 94.8 | 88.5 | 92.1 | 36 |
+
+- Qwen 35B thinking off on the lab sheets was run on 2026-12-02 (tag `lab_off`, master build, `q35_lab_off.sh`): 100 / 100 / 98.3 on both seeds, 37-56 s per page. Its boring-log value and time are the older `think_off` run.
+- Bonsai is near the Qwen 35B on accuracy: best on the lab sheets with thinking on (99.0). With thinking off it is 1 point below the 35B (95.7 against 96.6) at ~3x the time. Its weak page is boring 01 (90-91 in both modes, headers 16-19/22), like the others.
+- It is 2.3-3x slower than the Qwen 35B per page: dense 27B, ~48-70 ms per token here against ~28 for the 35B, and prefill at `-ub 128`. Thinking off gives up 1 point for 40% less time.
+- The page-01 smoke runs before the fix (69.4%) had the images encoded on the CPU, and are not used.
+- **Other models and the refusal line** (`refuse_check.sh`, one page each, master and inkling builds without the fix): Qwen 35B (6 pages) and Inkling had no refusals; their hot stores leave 770-860 MiB free on the card, far above the ~330 MiB line. Gemma had one: the 160 MiB compute buffer of its MTP drafter at load, the same refusal as in every start on 2026-11-27, before the reboot. It is reserved again later; MTP worked (96% of drafts accepted). So only `--stream-weights auto` fills the card close enough to hit the line. The fix is in `ggml-cuda.cu` and would apply to all of them once merged.
