@@ -232,6 +232,7 @@ llama_context::llama_context(
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
+    cparams.layer_inp_attn_mix       = false;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
@@ -423,7 +424,9 @@ llama_context::llama_context(
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            // a unified cache attends to the cells of each sequence only
+            // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
+            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -2687,6 +2690,13 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     }
 }
 
+void llama_context::set_layer_inp_attn_mix(bool value) {
+    if (cparams.layer_inp_attn_mix != value) {
+        sched_need_reserve = true;
+    }
+    cparams.layer_inp_attn_mix = value;
+}
+
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -4305,7 +4315,34 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
-    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
+    // DFlash2 runs its lm head and selector on every row of a token batch, and a token batch holds only the draft
+    // blocks (n_outputs rows); a larger batch only injects target features. Reserve each at its real size.
+    const bool dflash_rows = model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0;
+    if (!dflash_rows || n_tokens <= n_outputs) {
+        return graph_reserve_impl(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes, false);
+    }
+
+    std::vector<size_t> sizes_inject;
+    if (sizes) {
+        sizes_inject.assign(ggml_backend_sched_get_n_backends(sched.get()), 0);
+    }
+    if (!graph_reserve_impl(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes ? sizes_inject.data() : nullptr, true)) {
+        return nullptr;
+    }
+
+    // the token graph goes last, so the reserve result keeps its logits
+    ggml_cgraph * gf = graph_reserve_impl(n_outputs, n_seqs, n_outputs, mctx, split_only, sizes, false);
+    if (gf && sizes) {
+        for (size_t i = 0; i < sizes_inject.size(); i++) {
+            sizes[i] = std::max(sizes[i], sizes_inject[i]);
+        }
+    }
+    return gf;
+}
+
+ggml_cgraph * llama_context::graph_reserve_impl(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool inject) {
+    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u%s\n", __func__, n_tokens, n_seqs, n_outputs, inject ? " (inject)" : "");
     GGML_ASSERT(n_outputs >= 1);
 
     if (n_tokens % n_seqs != 0) {
@@ -4333,6 +4370,18 @@ ggml_cgraph * llama_context::graph_reserve(
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+
+    // graph building only checks these pointers, the reserve never sets the inputs
+    static float   inject_embd_dummy = 0.0f;
+    static int32_t inject_row_dummy  = 0;
+    if (inject) {
+        ubatch.token = nullptr;
+        if (supports_embd_row()) {
+            ubatch.embd_row = &inject_row_dummy;
+        } else {
+            ubatch.embd = &inject_embd_dummy;
+        }
+    }
 
     auto * res = gf_res_reserve.get();
 
@@ -6321,6 +6370,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_layer_inp_attn_mix(llama_context * ctx, bool value) {
+    ctx->set_layer_inp_attn_mix(value);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

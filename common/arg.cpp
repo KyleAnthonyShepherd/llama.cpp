@@ -4624,6 +4624,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_UBATCH"));
     add_opt(common_arg(
+        {"--spec-draft-feature-source"}, "{auto,mean,attn_mix}",
+        "target layer input that a DFlash draft reads on a hyper-connection model (qwen4exp): mean = the mean of the "
+        "residual streams, attn_mix = the attention input mix; auto reads dflash.target.feature_source from the draft "
+        "GGUF, else mean (default: auto). The Qwen4-35B-A3B DFlash2 drafts of unsloth and RadixArk need attn_mix",
+        [](common_params & params, const std::string & value) {
+            if (value != "auto" && value != "mean" && value != "attn_mix") {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.feature_source = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_FEATURE_SOURCE"));
+    add_opt(common_arg(
         {"--spec-adaptive-width"},
         string_format("adapt the draft per step. with the expert hot store: compute --spec-draft-p-min, a draft token is "
             "kept only when its confidence beats what the cold experts it pulls cost to verify. without it: pick the "

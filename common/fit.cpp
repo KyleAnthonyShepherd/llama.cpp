@@ -65,8 +65,37 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         uint32_t & hp_n_expert_used,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        const char * path_target = nullptr,
+        const llama_model_params * mparams_target = nullptr,
+        const llama_context_params * cparams_target = nullptr) {
     common_fit_log_scope log_scope(log_level);
+
+    // a draft that borrows tensors of its target (DFlash, EAGLE3) is measured next to a no-alloc target context
+    struct target_ctx {
+        llama_model   * model = nullptr;
+        llama_context * ctx   = nullptr;
+        ~target_ctx() {
+            llama_free(ctx);
+            llama_model_free(model);
+        }
+    } target;
+
+    llama_context_params cparams_copy = *cparams;
+    if (path_target != nullptr) {
+        llama_model_params mparams_t = *mparams_target;
+        mparams_t.no_alloc  = true;
+        mparams_t.load_mode = LLAMA_LOAD_MODE_NONE;
+        target.model = llama_model_load_from_file(path_target, mparams_t);
+        if (target.model == nullptr) {
+            throw std::runtime_error("failed to load the target model");
+        }
+        target.ctx = llama_init_from_model(target.model, *cparams_target);
+        if (target.ctx == nullptr) {
+            throw std::runtime_error("failed to create the target llama_context");
+        }
+        cparams_copy.ctx_other = target.ctx;
+    }
 
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
@@ -77,7 +106,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         throw std::runtime_error("failed to load model");
     }
 
-    llama_context * ctx = llama_init_from_model(model, *cparams);
+    llama_context * ctx = llama_init_from_model(model, cparams_copy);
     if (ctx == nullptr) {
         llama_model_free(model);
         throw std::runtime_error("failed to create llama_context from model");
@@ -317,12 +346,20 @@ static void common_params_fit_impl(
             try {
                 measured = common_get_device_memory_data_impl(
                     extra->path_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, neu_extra, log_level);
-            } catch (const std::runtime_error & e) {
-                // the extra model is optional, fit the main model alone rather than giving up
-                LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
-                dmds_extra = dmds_t(devs.size() + 1);
-                n_ctx_extra = cparams->n_ctx;
-                return;
+            } catch (const std::runtime_error & e_alone) {
+                // a draft that needs its target context (DFlash, EAGLE3): measure it next to a no-alloc main model context
+                try {
+                    measured = common_get_device_memory_data_impl(
+                        extra->path_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, neu_extra, log_level,
+                        path_model, mparams, cparams);
+                } catch (const std::runtime_error & e) {
+                    // the extra model is optional, fit the main model alone rather than giving up
+                    LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
+                    dmds_extra = dmds_t(devs.size() + 1);
+                    n_ctx_extra = cparams->n_ctx;
+                    return;
+                }
+                LOG_TRC("%s: measured the extra model next to a target context (alone: %s)\n", __func__, e_alone.what());
             }
 
             dmds_extra = dmds_t(devs.size() + 1);
