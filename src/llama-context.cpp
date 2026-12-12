@@ -232,6 +232,7 @@ llama_context::llama_context(
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
+    cparams.layer_inp_attn_mix       = false;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
@@ -2687,6 +2688,13 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     if (cparams.embeddings_layer_inp_dev) {
         layer_inp_dev_alloc();
     }
+}
+
+void llama_context::set_layer_inp_attn_mix(bool value) {
+    if (cparams.layer_inp_attn_mix != value) {
+        sched_need_reserve = true;
+    }
+    cparams.layer_inp_attn_mix = value;
 }
 
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
@@ -6362,6 +6370,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_layer_inp_attn_mix(llama_context * ctx, bool value) {
+    ctx->set_layer_inp_attn_mix(value);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

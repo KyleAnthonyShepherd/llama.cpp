@@ -1145,6 +1145,21 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // hyper-connection targets: the layer input source the draft was trained on (see upstream #33695, #33879)
+        {
+            std::string source = this->params.feature_source;
+            if (source == "auto") {
+                char buf[32] = {};
+                source = "mean";
+                if (llama_model_meta_val_str(model_dft, "dflash.target.feature_source", buf, sizeof(buf)) >= 0 &&
+                        (std::strcmp(buf, "attn_mix") == 0 || std::strcmp(buf, "post_next_hc_mix") == 0)) {
+                    source = "attn_mix";
+                }
+            }
+            llama_set_layer_inp_attn_mix(ctx_tgt, source == "attn_mix");
+            LOG_INF("%s: DFlash feature source: %s (used by hyper-connection targets only)\n", __func__, source.c_str());
+        }
+
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
         {
             const char * env = getenv("LLAMA_DFLASH_DEV");
