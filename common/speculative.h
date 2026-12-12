@@ -29,6 +29,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// the type of the implementation that made the last draft of seq_id (NONE if none)
+enum common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 
@@ -85,6 +88,9 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // try this implementation first for this sequence (server --spec-policy), NONE = the configured order
+    enum common_speculative_type prefer = COMMON_SPECULATIVE_TYPE_NONE;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

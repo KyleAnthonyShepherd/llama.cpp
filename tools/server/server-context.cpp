@@ -5,6 +5,7 @@
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
+#include "server-draft-region.h"
 #include "server-http.h"
 #include "server-loop-guard.h"
 #include "server-task.h"
@@ -51,6 +52,16 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+// env LLAMA_SPEC_STEP_TRACE=<file>: a JSON line per generated token ("tok") and per speculative verify step ("step"),
+// for per-region drafter studies (toolbag/tests/qwen4/mtp1207/regions.py)
+static FILE * spec_step_trace() {
+    static FILE * f = []() -> FILE * {
+        const char * path = getenv("LLAMA_SPEC_STEP_TRACE");
+        return path ? fopen(path, "a") : nullptr;
+    }();
+    return f;
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -875,6 +886,9 @@ struct server_slot {
 
     server_spec_width spec_w;
     server_spec_depth spec_d;
+
+    // what the model is writing now, for --spec-policy
+    server_draft_region draft_region;
 
     server_slot_guard guard;
 
@@ -2168,6 +2182,9 @@ private:
 
     common_speculative_ptr spec;
 
+    // --spec-policy: drafter and depth per output region
+    server_draft_policy draft_policy;
+
     server_guard_template guard_tmpl;
 
     // GPU lease: decode stops and the tenants that step aside for an image encode stay aside, so that another
@@ -2684,6 +2701,17 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+
+            if (!params_base.speculative.policy.empty()) {
+                try {
+                    draft_policy.load(params_base.speculative.policy);
+                    draft_policy.resolve(params_base.speculative.types);
+                    SRV_INF("drafting by output region, policy '%s'\n", params_base.speculative.policy.c_str());
+                } catch (const std::exception & e) {
+                    SRV_ERR("--spec-policy: %s\n", e.what());
+                    return false;
+                }
+            }
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -3504,6 +3532,21 @@ private:
 
         guard_begin(slot);
 
+        // the region tracker starts inside thinking when the prompt opened it (e.g. a generation prompt ending in <think>)
+        {
+            std::string tail;
+            const auto & toks = slot.task->tokens;
+            for (size_t i = toks.size() > 4 ? toks.size() - 4 : 0; i < toks.size(); i++) {
+                if (toks[i] != LLAMA_TOKEN_NULL) {
+                    tail += common_token_to_piece(slot.ctx_tgt, toks[i], true);
+                }
+            }
+            while (!tail.empty() && isspace((unsigned char) tail.back())) {
+                tail.pop_back();
+            }
+            slot.draft_region.reset(tail.size() >= 7 && tail.compare(tail.size() - 7, 7, "<think>") == 0);
+        }
+
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
         } else {
@@ -4224,6 +4267,14 @@ private:
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
+
+        if (FILE * f_trace = spec_step_trace()) {
+            const json line = {{"tok", slot.task->id}, {"slot", slot.id}, {"us", ggml_time_us()}, {"t", token_str}};
+            fprintf(f_trace, "%s\n", safe_json_to_str(line).c_str());
+            fflush(f_trace);
+        }
+
+        slot.draft_region.feed(token_str);
 
         if (slot.task->params.loop_guard.mode != COMMON_LOOP_GUARD_OFF && slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
             guard_push(slot, result, token_str);
@@ -6848,6 +6899,16 @@ private:
                     n_draft_max = std::min(n_draft_max, slot.spec_d.next());
                 }
 
+                // --spec-policy: the depth and the drafter for what the model is writing now
+                common_speculative_type draft_prefer = COMMON_SPECULATIVE_TYPE_NONE;
+                if (draft_policy.enabled && n_draft_max > 0) {
+                    const auto rule = draft_policy.lookup(slot.draft_region, slot.task->params.draft_tools);
+                    if (rule.n_max > 0) {
+                        n_draft_max = std::min(n_draft_max, rule.n_max);
+                    }
+                    draft_prefer = rule.type;
+                }
+
                 // the width stays where the user put it. What adapts is how sure the drafter has
                 // to be before it adds another token, which is what actually costs cold experts
                 const float p_min_cur = slot.spec_w.p_min();
@@ -6898,6 +6959,7 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        common_speculative_get_draft_params(spec.get(), slot.id).prefer = draft_prefer;
 
                         drafting.push_back(&slot);
                     }
@@ -8302,6 +8364,19 @@ private:
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
+            }
+
+            if (FILE * f_trace = spec_step_trace()) {
+                const json line = {
+                    {"step",    slot.task ? slot.task->id : -1},
+                    {"slot",    slot.id},
+                    {"drafter", common_speculative_type_to_str(common_speculative_last_type(spec.get(), slot.id))},
+                    {"n_draft", n_draft},
+                    {"n_acc",   n_accepted},
+                    {"region",  slot.draft_region.name()},
+                };
+                fprintf(f_trace, "%s\n", line.dump().c_str());
+                fflush(f_trace);
             }
 
             // add accepted tokens to the prompt

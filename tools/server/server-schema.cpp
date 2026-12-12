@@ -1,6 +1,7 @@
 #include "server-schema.h"
 
 #include "json-schema-to-grammar.h"
+#include "server-draft-region.h"
 
 #include <unordered_set>
 
@@ -80,6 +81,12 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_num("t_max_predict_ms", params.t_max_predict_ms))
         ->set_hard_limits(-1, std::numeric_limits<int64_t>::max())
         ->set_desc("Set a time limit in milliseconds for the prediction phase. The timeout triggers if generation exceeds this time (measured since the first token) and a newline has been generated. Useful for FIM applications"));
+
+    add((new field_json("tools"))
+        ->set_desc("The request's tools; only read here for x-llama-draft keys (per tool or per parameter), see --spec-policy")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            ctx.params.draft_tools = server_draft_tool_hints(data.at("tools"));
+        }));
 
     add((new field_json("response_fields"))
         ->set_desc("A list of response fields to return. Missing fields are omitted without error. Fields with a slash are unnested (e.g. generation_settings/n_predict moves n_predict to the root)")

@@ -397,6 +397,10 @@ struct common_params_speculative {
     // needs the expert hot store to price a batch, see server_spec_width
     bool adaptive_width = false;
 
+    // drafter and depth per output region (answer, thinking, tool call, tool argument): a JSON file or "default",
+    // empty = off. See PLAN-region-drafting.md
+    std::string policy;
+
     double synth_len = -1.0;
     std::vector<double> synth_rates;
 

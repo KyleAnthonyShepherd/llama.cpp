@@ -4647,6 +4647,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_ADAPTIVE_WIDTH"));
     add_opt(common_arg(
+        {"--spec-policy"}, "FILE",
+        "pick the drafter and the draft depth by what the model is writing: the answer, thinking, a tool call or one "
+        "argument of one tool. FILE is a JSON policy over the built-in rules, or 'default' for those alone; a tool definition can carry "
+        "its own rule in an x-llama-draft key. --spec-draft-n-max stays the ceiling (default: off)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.policy = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_POLICY"));
+    add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
         [](common_params & params, int value) {

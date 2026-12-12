@@ -99,6 +99,8 @@ struct task_params {
     int32_t repetition_stop = 0; // stop once the last N generated tokens repeat one sequence 3+ times, 0 = disabled
 
     struct common_params_loop_guard loop_guard;
+
+    json draft_tools = json::object(); // x-llama-draft keys of the request's tools, see server_draft_tool_hints
     bool guard_thinking = true; // the request has thinking on, a reply opened after a loop guard note thinks too
 
     int32_t n_cache_reuse = 0; // min chunk size to attempt reusing from the cache via KV shifting (0 = disabled)

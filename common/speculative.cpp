@@ -3956,7 +3956,8 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
-    for (auto & impl : spec->impls) {
+    // draft with one implementation for every sequence still drafting, returns how many still are
+    const auto run = [&](std::unique_ptr<common_speculative_impl> & impl) -> int {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
@@ -4008,7 +4009,39 @@ void common_speculative_draft(common_speculative * spec) {
             }
         }
 
-        if (n_drafting == 0) {
+        return n_drafting;
+    };
+
+    // a sequence can name the implementation to try first (server --spec-policy); it falls back to the configured order
+    bool any_prefer = false;
+    for (const auto & dp : dparams) {
+        any_prefer |= dp.drafting && dp.prefer != COMMON_SPECULATIVE_TYPE_NONE;
+    }
+    if (any_prefer) {
+        std::vector<char> held(dparams.size());
+        for (auto & impl : spec->impls) {
+            bool any = false;
+            for (size_t s = 0; s < dparams.size(); ++s) {
+                auto & dp = dparams[s];
+                held[s] = dp.drafting && dp.prefer != impl->type;
+                if (held[s]) {
+                    dp.drafting = false;
+                }
+                any |= dp.drafting;
+            }
+            if (any) {
+                run(impl);
+            }
+            for (size_t s = 0; s < dparams.size(); ++s) {
+                if (held[s]) {
+                    dparams[s].drafting = true;
+                }
+            }
+        }
+    }
+
+    for (auto & impl : spec->impls) {
+        if (run(impl) == 0) {
             break;
         }
     }
@@ -4021,6 +4054,13 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+}
+
+enum common_speculative_type common_speculative_last_type(const common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr || seq_id < 0 || (size_t) seq_id >= spec->impl_last.size() || spec->impl_last[seq_id] == nullptr) {
+        return COMMON_SPECULATIVE_TYPE_NONE;
+    }
+    return spec->impl_last[seq_id]->type;
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
