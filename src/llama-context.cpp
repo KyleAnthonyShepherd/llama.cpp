@@ -4307,7 +4307,34 @@ static void ubatch_prepare_reserve(
 
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
-    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
+    // DFlash2 runs its lm head and selector on every row of a token batch, and a token batch holds only the draft
+    // blocks (n_outputs rows); a larger batch only injects target features. Reserve each at its real size.
+    const bool dflash_rows = model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0;
+    if (!dflash_rows || n_tokens <= n_outputs) {
+        return graph_reserve_impl(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes, false);
+    }
+
+    std::vector<size_t> sizes_inject;
+    if (sizes) {
+        sizes_inject.assign(ggml_backend_sched_get_n_backends(sched.get()), 0);
+    }
+    if (!graph_reserve_impl(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes ? sizes_inject.data() : nullptr, true)) {
+        return nullptr;
+    }
+
+    // the token graph goes last, so the reserve result keeps its logits
+    ggml_cgraph * gf = graph_reserve_impl(n_outputs, n_seqs, n_outputs, mctx, split_only, sizes, false);
+    if (gf && sizes) {
+        for (size_t i = 0; i < sizes_inject.size(); i++) {
+            sizes[i] = std::max(sizes[i], sizes_inject[i]);
+        }
+    }
+    return gf;
+}
+
+ggml_cgraph * llama_context::graph_reserve_impl(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool inject) {
+    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u%s\n", __func__, n_tokens, n_seqs, n_outputs, inject ? " (inject)" : "");
     GGML_ASSERT(n_outputs >= 1);
 
     if (n_tokens % n_seqs != 0) {
@@ -4335,6 +4362,18 @@ ggml_cgraph * llama_context::graph_reserve(
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+
+    // graph building only checks these pointers, the reserve never sets the inputs
+    static float   inject_embd_dummy = 0.0f;
+    static int32_t inject_row_dummy  = 0;
+    if (inject) {
+        ubatch.token = nullptr;
+        if (supports_embd_row()) {
+            ubatch.embd_row = &inject_row_dummy;
+        } else {
+            ubatch.embd = &inject_embd_dummy;
+        }
+    }
 
     auto * res = gf_res_reserve.get();
 
