@@ -104,8 +104,10 @@ Where a rule can come from, highest priority first:
 3. **Built-in defaults** (`--spec-policy default`), the first five lines above, from step 0 (7.1).
    A rule's `n_max` is capped by `--spec-draft-n-max`, so run the defaults with 3.
 
-A rule naming a drafter that is not loaded falls back to `default`. Depth is capped by the tier
-limit (`PLAN-adaptive-draft-width.md` section 5.2: width 3 under `-ehs`, a correctness bound).
+A rule naming a drafter that is not loaded falls back to `default`. Depth is capped by
+`--spec-draft-n-max`. (The old 4-token tier limit of `PLAN-adaptive-draft-width.md` 5.2 is gone
+since `ea8c159b2`, 2026-11-10: cold draws take hot id -1, and the tier serves verify batches up
+to the op-offload threshold, 127 tokens on the laptop.)
 
 ## 4. Where it hooks in
 
@@ -151,9 +153,9 @@ edit-heavy agent replay.
 
 **Step 4 - lazy DFlash2 next to MTP** (Kyle, 2026-12-12: like the mmproj under
 `--mmproj-weights-host --mmproj-compute-lazy`, in VRAM only while it drafts). Section 7 has the
-design. Gate first: DFlash2 must beat MTP n3 in its region by more than its activation costs.
-On this laptop step 0 says it does not (section 7.1), so step 4 waits for the gate to open
-(tier limit lifted, or a box with more VRAM).
+design. Gate first: DFlash2 must beat MTP's best depth in its region by more than its activation
+costs. On this laptop it does not, at width 3 or 6 (section 7.1), so step 4 waits for a box
+where wide verifies are cheap.
 
 **Step 5 - learn it.** Per `(region, drafter, depth)`: running acceptance and step time, kept
 across requests (this fixes the adaptive-width warm-up, its section 7.1 item 2); pick the best
@@ -164,8 +166,8 @@ priors that the stats can overrule only after enough steps.
 
 - **Output must not change.** Speculation is exact, so any byte difference at temp 0 between
   policy and fixed n1 is a bug.
-- **Tier limit.** Depth 3 is the widest safe draft under `-ehs`; DFlash2 blocks are 8, so it drafts
-  at most 3 there.
+- **Wide verifies are expensive under `-ehs`**, though served by the tier: each extra token
+  brings its own cold experts, computed on the CPU. Depth is a cost question (7.1), not a bound.
 - **Region tracker drift.** A missed `</parameter>` leaves the slot in the wrong region for the rest
   of the answer: wrong speed, never wrong output. Reset at each `<tool_call>` and each `</tool_call>`.
 - **Sync cost of a loaded but idle drafter** (step 4), paid on every token.
@@ -174,80 +176,90 @@ priors that the stats can overrule only after enough steps.
 
 ## 7. Step 4 design: a lazy DFlash2 drafter
 
-### 7.1 What step 0 says about it on this laptop
+### 7.1 What the measurements say on this laptop (gate: closed)
 
 Step 0 (2026-12-12, `toolbag/tests/qwen4/mtp1207`, `summary_s0.py`; 9 arms x 2 passes, Kyle's
 flags, greedy). Step cost from the totals: ~40 ms with no draft, 65 ms at k=1, 85 at k=2, 100 at
-k=3 (MTP; DFlash2 k=3 ~98 ms). In `write_file.content`, MTP n3 accepts 0.88 and DFlash2 n3 0.84,
-37.7 vs 38.7 t/s pooled: a tie, with DFlash2 resident the whole time.
+k=3. In `write_file.content`, MTP n3 accepts 0.88 and DFlash2 n3 0.84, 37.7 vs 38.7 t/s: a tie,
+with DFlash2 resident the whole time.
 
-DFlash2's strength is its 8-token block, and under `-ehs` a verify batch over 4 tokens bypasses
-the expert tier: stock `mul_mat_id` reads every selected expert from host RAM
-(`PLAN-adaptive-draft-width.md` 5.2). Step 0 shows the same thing for n-gram drafts, which ran
-up to 48-64 tokens, were ~all accepted, and still made the tool regions slower (18-29 t/s vs
-37-45 for MTP n3). At width 3 DFlash2 has no edge over MTP. So the lazy drafter pays only if:
-- the tier limit is lifted (the id compaction TODO, `src/llama-expert-tier.h:18-26`), letting
-  DFlash2 verify 5-8 tokens through the hot store, or
-- the box has room for the drafter and the hot store at once (the home server, or `-ehs 0`
-  setups where width is not capped).
+Deeper drafts (`run_deep.sh`, 2 passes, t/s with accepted tokens per step):
 
-The design below is for that day. It is written so the activation cost can be measured before
-any of it is built (7.5).
+| arm | content | thinking | tool_head | tool_arg | write_file.content | all |
+|---|---|---|---|---|---|---|
+| MTP n3 | 24.9 (1.76) | 29.7 (2.22) | 33.5 (2.98) | 40.2 (3.00) | 43.2 (2.68) | 30.3 |
+| MTP n4 | 22.7 (2.06) | 21.1 (2.82) | 34.4 (3.92) | 39.8 (4.00) | 35.3 (3.39) | 26.8 |
+| MTP n6 | 19.1 (2.33) | 25.3 (3.24) | 29.4 (5.55) | 35.5 (5.94) | 36.4 (4.31) | 23.7 |
+| DFlash2 n6 | 21.0 (2.30) | 22.3 (3.39) | 17.9 (1.44) | 21.6 (3.18) | 34.6 (4.43) | 22.9 |
 
-### 7.2 Lifecycle
+The tier is not the limit (it serves verifies up to 127 tokens since `ea8c159b2`). The cost is:
+every extra token in a verify routes to its own experts, and the cold ones run on the CPU. A step
+at width 6 costs ~155 ms against ~85 ms at width 3, so even tool text accepted ~100 % at depth 6
+(5.94 of 6) is slower than depth 3. DFlash2 at width 6 accepts 4.43 tokens per step in
+`write_file.content`, its best region, and still loses to MTP n3 there by 20 %.
 
-| state | VRAM | what runs per token |
+**So on this laptop step 4 does not pay:** DFlash2 resident loses (or at width 3 ties) its own
+best region, and lazy loading only adds the warm-up. It becomes worth building where a wide
+verify is cheap: experts resident (a bigger GPU, or a dense target), so step cost grows slowly
+with width. Re-run `run_deep.sh` there first; build when DFlash2 n6 beats MTP's best depth in
+`write_file.content` by more than ~15 %.
+
+### 7.2 Split residency: inject resident, drafting weights lazy
+
+The drafter's KV comes straight from the target features: the inject graph
+(`src/models/dflash.cpp` `build_inject`) reads only `fc`, `enc.output_norm`, and each layer's
+`attn_k`, `attn_v` and `attn_k_norm`. Of the 400 MiB of Q8_0 weights that is ~27 MiB. The KV
+cache is 5 layers x 2048-token window x 2 KV heads x 128 x (K+V) in f16, ~10 MiB. Everything
+else (Q/O, FFN, the conv projections, the 129 MiB vocabulary selector, ~370 MiB) is used only
+when it drafts. So:
+
+- **Always resident:** the inject weights, the KV, the inject compute buffer. The drafter is
+  injected after every target batch as today, so it is always current: no replay and no feature
+  ring.
+- **Lazy:** the drafting weights. They live in a pinned host buffer. Warming allocates a device
+  buffer, copies them in and points the tensors at it. Cooling points them back and frees it.
+
+| state | VRAM | per token |
 |---|---|---|
-| cold | none; weights in pinned host RAM (431 MiB Q8_0) | target captures the 5 feature rows into a host ring (7.3) |
-| warming | upload in flight on a side stream | MTP drafts; nothing waits |
-| hot | weights + compute + its KV (window) | DFlash2 drafts in its regions; MTP stays in sync |
-| cooling | as hot, for a grace period | MTP drafts; DFlash2 kept fed so a next region skips the upload |
+| cold | ~40 MiB + inject compute | MTP drafts; DFlash2 injects only |
+| hot | + ~370 MiB weights + draft compute (24 MiB) | DFlash2 drafts in its regions |
+| cooling | as hot, for a grace period | MTP drafts; a next region skips the upload |
 
-- **Trigger early.** The region tracker knows the tool name at `<function=write_file>`, ~10-20
-  tokens before `<parameter=content>`. The policy's `lookup` for any parameter of the current tool
-  returns a DFlash rule, so warming starts at the function marker. At ~2.8 GiB/s (the hot
-  store's measured host->device rate) 431 MiB is ~150 ms, about the tool head and path at
-  30-40 t/s. If it is not hot in time, MTP keeps drafting; the policy falls back per step.
-- **Make room the way an image encode does.** Use `vram_step_aside`
-  (`tools/server/server-context.cpp:1432`): `llama_expert_hotstore_free_bytes(ctx, need)` first.
-  `need` is the weights plus the drafter's compute and KV, from the fit dry run at load (7.4).
-  Never spill the KV cache for a drafter: if the hot store cannot give the room, stay cold.
-- **Cool down with hysteresis.** Stay hot until the region has been left for N tokens or the
-  request ends (agents often write several files in a row). Then free the weights and buffers and
-  call `llama_expert_hotstore_refit`. A request that never hits a DFlash region never warms it.
+- **Trigger early.** The region tracker knows the tool name at `<function=write_file>`, 10-20
+  tokens before `<parameter=content>`. If the policy's rule for any parameter of the current tool
+  is DFlash, warming starts at the function marker. At ~2.8 GiB/s (the hot store's measured
+  host->device rate) 370 MiB is ~130 ms, about one and a half tokens. Until it is hot the policy
+  falls back to MTP, step by step.
+- **Make room the way an image encode does.** Call `llama_expert_hotstore_free_bytes(ctx, need)`
+  (`tools/server/server-context.cpp:1432`, `vram_step_aside`) with `need` = lazy weights + draft
+  compute. Never spill the KV cache for a drafter: if the hot store cannot give the room, stay
+  cold.
+- **Cool down with hysteresis.** Stay hot until N tokens after the region ends or the request ends
+  (agents write several files in a row). Then free and `llama_expert_hotstore_refit`.
 
-### 7.3 Keeping a cold drafter in sync
+### 7.3 What has to be built
 
-DFlash conditions on target features of the recent context (its sliding attention window), which
-it gets by feature injection after every verify. A cold drafter misses them, so:
-- **The target always captures** the 5 tapped rows per accepted token (`attn_mix` source, the
-  same tap `llama_set_layer_inp_attn_mix` turns on). It copies them async to a pinned host ring of
-  the window size: about 5 x n_embd x 4 B per token, tens of MiB for the window, no VRAM, no sync
-  point.
-- **On warm-up**, one inject batch replays the ring into the drafter's KV, then it is current. This
-  is the inject graph the reserve already sizes (`graph_reserve_impl(..., inject=true)`).
-- **MTP keeps its own catch-up** as today; the two drafters never share a context.
+- **A second draft context.** `common_speculative_init_result` makes one draft context today: the
+  DFlash model's when `-md` is given, else MTP's (`common/speculative.cpp:3618-3660`). It needs
+  both, each impl bound to its own.
+- **Placement at load:** the existing draft tensor overrides
+  (`params.speculative.draft.tensor_buft_overrides`) put the drafting tensors in a host buffer.
+  `--spec-draft-lazy` adds the regex for them, so fit measures the cold footprint with no new fit
+  code.
+- **`llama_model_lazy_load(model, bool)`** (llama-ext): allocate or free one device buffer for the
+  host-placed tensors of a model, copy, swap `tensor->buffer/data`, and invalidate the graphs that
+  read them (scheduler reset, CUDA graph re-capture). Returns the ms it took.
+- **The DFlash impl** drafts nothing while cold (MTP drafts); `process()` (inject) runs always.
+- **The server** owns the state machine: warm on a DFlash rule ahead, room from the hot store,
+  cool-down counter, refit. Flags `--spec-draft-lazy`, `--spec-draft-cooldown N` (tokens).
+- **Trace:** step lines get the drafter state and the warm-up ms.
 
-### 7.4 What has to be built
+### 7.4 Measure before building
 
-- **A second draft context.** `common_speculative_init_result` makes one draft context today, the
-  DFlash model's when `-md` is given, else MTP's (`common/speculative.cpp:3618-3660`). It needs two,
-  each impl bound to its own. Only the DFlash one can be unloaded.
-- **Unloadable model weights.** Load the drafter's tensors into a host buffer (pinned) and make the
-  device buffer on warm-up. The mmproj does this for its weights under `--mmproj-weights-host`
-  (`tools/mtmd/clip.cpp`, `compute_release()` for the compute side). For a llama_model it is new:
-  a `llama_model_offload(model, bool)` that moves the weight buffers and keeps tensor pointers valid.
-- **Fit.** It counts the drafter as cold: nothing resident except the feature ring (host). It also
-  records the hot-state size so warming knows `need`. `common_fit_extra_model` stays a single
-  model plus this note.
-- **Flags.** `--spec-draft-lazy` (DFlash only), `--spec-draft-cooldown N`.
-- **Trace.** The step trace gets the drafter state (cold/warming/hot/cooling) and the warm-up ms.
-
-### 7.5 Measure before building
-
-1. Feature capture cost with no DFlash at all: add the async copy of the 5 rows to the MTP arm,
-   compare t/s (target: under 1 %).
-2. Activation cost: time `llama_expert_hotstore_free_bytes` plus a 431 MiB pinned upload, and the
-   refit after. Also the slices lost, x the 13 %/5-slices measured in section 1.
-3. The ceiling: DFlash2 resident with the tier limit lifted (or `-ehs 0`, widths 5-8) in
-   `write_file.content`, vs MTP n3. If that is under +15 % there, step 4 is not worth its code.
+1. Inject cost while cold: DFlash2 resident, `--spec-type draft-mtp,draft-dflash2` with a policy
+   that never picks DFlash2, vs MTP alone (both injecting and MTP drafting, as cold would).
+2. Activation cost: a 370 MiB pinned upload plus `llama_expert_hotstore_free_bytes` and the refit,
+   and the slices lost while hot.
+3. The ceiling: DFlash2 resident at widths 3 and 6 in `write_file.content`, vs MTP at the best
+   depth there. If DFlash2 does not win its region by more than (2) costs over a typical region
+   (300-1500 tokens), step 4 is not worth its code.
