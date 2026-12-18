@@ -6206,9 +6206,11 @@ private:
                         }
                     } else {
                         // read the token count first, then the tokens and the state. returns 0 on failure
-                        const auto load_file = [slot](llama_context * ctx, const std::string & path, llama_tokens & tokens) {
+                        // n_file_tokens: the token count in the file's header, known even when the state does not fit
+                        const auto load_file = [slot](llama_context * ctx, const std::string & path, llama_tokens & tokens, size_t & n_file_tokens) {
                             size_t n_tokens = 0;
                             size_t n = llama_state_seq_load_file(ctx, path.c_str(), slot->id, nullptr, 0, &n_tokens);
+                            n_file_tokens = n != 0 ? n_tokens : 0;
                             if (n != 0) {
                                 tokens.resize(std::max<size_t>(1, n_tokens));
                                 n = llama_state_seq_load_file(ctx, path.c_str(), slot->id, tokens.data(), tokens.size(), &n_tokens);
@@ -6219,12 +6221,18 @@ private:
 
                         try {
                             llama_tokens packed;
-                            nread = load_file(ctx_tgt, filepath, packed);
+                            size_t n_file_tokens = 0;
+                            nread = load_file(ctx_tgt, filepath, packed, n_file_tokens);
 
-                            // the file does not say how big the state is until it is read, so unlike the RAM
-                            // path this can only grow after the attempt failed. The file is still there, so trying again is safe
+                            // under --ctx-max the cache may be smaller than the saved state. Grow it to the size the
+                            // header gives (growing to --ctx-max instead fails when that much KV does not fit, e.g.
+                            // 262144 on a 6 GB GPU), and only then, as a last try, all the way. The file is still
+                            // there, so reading it again is safe
+                            if (nread == 0 && n_file_tokens > 0 && maybe_grow_for_restore(*slot, (int32_t) n_file_tokens)) {
+                                nread = load_file(ctx_tgt, filepath, packed, n_file_tokens);
+                            }
                             if (nread == 0 && maybe_grow_for_restore(*slot, 0)) {
-                                nread = load_file(ctx_tgt, filepath, packed);
+                                nread = load_file(ctx_tgt, filepath, packed, n_file_tokens);
                             }
 
                             if (nread == 0) {
