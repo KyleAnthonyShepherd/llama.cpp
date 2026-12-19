@@ -82,6 +82,9 @@ struct llama_model_loader {
     bool no_alloc;
     bool load_mtp;
 
+    // weights to stream to the GPU and their (pinned) host buffer type, set by the caller before the create_tensor() calls
+    std::unordered_map<std::string, ggml_backend_buffer_type_t> stream_weights;
+
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
     struct lazy_read {

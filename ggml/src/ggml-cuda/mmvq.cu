@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "mmvq-ptq1_0.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -364,7 +365,8 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     }
 #if !defined(GGML_USE_HIP)
     if (type == GGML_TYPE_PTQ1_0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING) {
-        return ne11 <= 7;
+        // measured on RTX 3060 Laptop (sm_86): the planar kernel wins at 5 columns, MMQ at 8
+        return ne11 <= 5;
     }
 #endif
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
@@ -1777,6 +1779,19 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // this check selects both the activation layout and the kernel that reads it
+        if (!ids && src0->type == GGML_TYPE_PTQ1_0 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+                mul_mat_vec_ptq1_0_pt_supported(ne00, ne11, fusion_local.gate != nullptr)) {
+            quantize_row_q8_1_planar_cuda(src1_d, src1_q8_1.get(), ne10, s11, ne10_padded, ne11, stream);
+            mul_mat_vec_ptq1_0_pt_switch(
+                src0->data, src1_q8_1.get(), fusion_local, dst_d, ne00, ne01, ne11,
+                src0->nb[1] / ts_src0, ne10_padded / QK8_1, dst->nb[1] / ts_dst, stream);
+            return;
+        }
+#endif
+
         quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 

@@ -143,7 +143,8 @@ LLAMA_API bool llama_expert_cold_last(const struct llama_context * ctx, int32_t 
 // was asked for at load. llama_set_n_ctx() already does this for its own context after it
 // shrinks, but it cannot see a sibling context on the same device that is about to be
 // resized in lockstep - call this once they have all settled to pick up what they released.
-// Returns the resident slot count, or -1 when the context has no hot store.
+// Returns the resident slot count, or -1 when the context has no hot store. A dense model with --stream-weights auto has
+// FFN weights instead of slots, this and llama_expert_hotstore_free_bytes() work on them and return how many are in VRAM.
 LLAMA_API int32_t llama_expert_hotstore_refit(struct llama_context * ctx);
 
 // Adaptive ubatch (n_ubatch_gen > 0): drop the large ubatch's compute buffers to the small ubatch's

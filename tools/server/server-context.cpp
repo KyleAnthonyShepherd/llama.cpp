@@ -1282,7 +1282,7 @@ struct server_slot {
 
         // what the generation had to work with: the hot store gives VRAM to the KV cache as it grows
         SLT_INF(*this,
-                "       hot store = %10d expert slots now, n_ctx = %d\n",
+                "       hot store = %10d expert slots or FFN weights now, n_ctx = %d\n",
                 llama_expert_hotstore_free_bytes(ctx_tgt, 0), llama_n_ctx(ctx_tgt));
         SLT_INF(*this,
                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
@@ -2374,6 +2374,12 @@ private:
         std::string & mmproj_path = params_base.mmproj.path;
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
+            // the weights fill the VRAM, a projector that stays there would slow down every token
+            if (params_base.n_stream_weights < 0 && params_base.mmproj_use_gpu && !(params_base.mmproj_weights_host && params_base.mmproj_compute_lazy)) {
+                SRV_INF("%s", "--stream-weights auto turns on --mmproj-weights-host and --mmproj-compute-lazy: the projector uses VRAM only during an encode\n");
+                params_base.mmproj_weights_host = true;
+                params_base.mmproj_compute_lazy = true;
+            }
             mparams.use_gpu          = params_base.mmproj_use_gpu;
             mparams.device           = params_base.mmproj_device;
             mparams.weights_host     = params_base.mmproj_weights_host;
@@ -6572,7 +6578,7 @@ private:
 
                 if (n_hot >= 0 && n_hot != n_hot_idle) {
                     if (n_hot_idle >= 0) {
-                        SRV_INF("expert hot store refit while idle: %d -> %d slots\n", n_hot_idle, n_hot);
+                        SRV_INF("hot store refit while idle: %d -> %d expert slots or FFN weights\n", n_hot_idle, n_hot);
                     }
 
                     n_hot_idle = n_hot;

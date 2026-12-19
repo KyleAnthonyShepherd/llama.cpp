@@ -220,17 +220,42 @@ static size_t ggml_cuda_nvml_free_vram(int device) {
     return (size_t) mem[1] / ggml_cuda_info().devices[device].physical_share_count;
 }
 
+// VRAM of the card the driver keeps back from this process. On WDDM it can refuse allocations
+// while the card still has hundreds of MiB free (seen: ~350 MiB on the 6 GB laptop card after a
+// reboot), where before it paged instead. The process' budget that the driver reports is no help:
+// it read 0 with ~340 MiB more still granted. So the line is learned from the first refusal.
+// 0 = none seen.
+static std::atomic<size_t> ggml_cuda_refused_free[GGML_CUDA_MAX_DEVICES];
+
 // free VRAM as the card reports it, falling back to the driver's budget figure
 size_t ggml_cuda_free_vram(int device) {
     const size_t nvml_free = ggml_cuda_nvml_free_vram(device);
     if (nvml_free > 0) {
-        return nvml_free;
+        const size_t kept = ggml_cuda_refused_free[device].load(std::memory_order_relaxed);
+        return nvml_free > kept ? nvml_free - kept : 0;
     }
 
     size_t free_mem = 0, total_mem = 0;
     ggml_backend_cuda_get_device_memory(device, &free_mem, &total_mem);
 
     return free_mem;
+}
+
+// an allocation failed although the card had room for it: from now on keep that much free
+static void ggml_cuda_note_alloc_failure(int device, size_t size) {
+    const size_t nvml_free = ggml_cuda_nvml_free_vram(device);
+    if (nvml_free <= size) {
+        return;
+    }
+    // the line is somewhere between nvml_free - size and nvml_free
+    const size_t kept = nvml_free - size;
+    size_t old = ggml_cuda_refused_free[device].load(std::memory_order_relaxed);
+    while (kept > old && !ggml_cuda_refused_free[device].compare_exchange_weak(old, kept)) {
+    }
+    if (kept > old) {
+        GGML_LOG_WARN("%s: device %d refused %.2f MiB with %.2f MiB free on the card: keeping %.2f MiB free from now on\n",
+                      __func__, device, size/1024.0/1024.0, nvml_free/1024.0/1024.0, kept/1024.0/1024.0);
+    }
 }
 
 // this is faster on Windows
@@ -325,6 +350,9 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
 #endif // defined(GGML_USE_HIP)
     } else {
         err = cudaMalloc(ptr, size);
+    }
+    if (err == cudaErrorMemoryAllocation) {
+        ggml_cuda_note_alloc_failure(device, size);
     }
     return err;
 }

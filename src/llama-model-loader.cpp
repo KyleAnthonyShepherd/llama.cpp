@@ -1235,6 +1235,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             return lazy_read::buft();
         }
 
+        // stays in pinned memory also with mmap, for fast uploads
+        if (const auto it = stream_weights.find(tn.str()); it != stream_weights.end()) {
+            return it->second;
+        }
+
         // select the buffer type for this tensor
         const buft_list_t * buft_list;
         switch (info.layer) {
@@ -1402,6 +1407,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
+    if (stream_weights.count(tn.str()) > 0) {
+        tensor->flags |= GGML_TENSOR_FLAG_STREAM;
+    }
 
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);

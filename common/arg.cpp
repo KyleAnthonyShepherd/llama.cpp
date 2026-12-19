@@ -3201,6 +3201,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_CPU_LAYERS"));
     add_opt(common_arg(
+        {"--stream-weights"}, "{N,auto}",
+        string_format("keep the ffn_down weights of N evenly spaced GPU layers in pinned host memory, to free VRAM. "
+            "Each step uploads them while the GPU computes the layers before them. 'auto' keeps as many weights in VRAM as fit, "
+            "changes that when the context grows, and splits the others between uploads and the CPU (default: %d)", params.n_stream_weights),
+        [](common_params & params, const std::string & value) {
+            params.n_stream_weights = value == "auto" ? -1 : std::stoi(value);
+            if (value != "auto" && params.n_stream_weights < 0) {
+                throw std::invalid_argument("stream-weights must be non-negative or auto");
+            }
+        }
+    ).set_env("LLAMA_ARG_STREAM_WEIGHTS"));
+    add_opt(common_arg(
         {"--kv-spill-margin"}, "MiB",
         string_format("VRAM to keep free when the KV cache grows (see --ctx-max). Layers that do not fit move to host memory, "
             "lowest first, and move back when the cache shrinks (default: %d)", params.kv_spill_margin),

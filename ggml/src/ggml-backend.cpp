@@ -1266,6 +1266,7 @@ struct ggml_backend_sched {
     ggml_backend_t        pf_backend;    // copy backend, has its own stream
     int                   pf_backend_id; // sched backend on the same device, it reads the slots
     int                   pf_n_slots;
+    const struct ggml_tensor * pf_ahead; // streamed weight in the first slot, uploaded at the end of the last graph
     size_t                pf_slot_size;
     ggml_backend_buffer_t pf_buf;        // pf_n_slots * pf_slot_size
     struct ggml_context * pf_ctx;
@@ -1438,7 +1439,9 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                         continue;
                     }
                     for (int b = 0; b < src_backend_id; b++) {
-                        if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                        // a streamed weight goes to the GPU at every batch size
+                        const bool stream = b == sched->pf_backend_id && tensor->op == GGML_OP_MUL_MAT && (src->flags & GGML_TENSOR_FLAG_STREAM);
+                        if (ggml_backend_supports_op(sched->backends[b], tensor) && (stream || ggml_backend_offload_op(sched->backends[b], tensor))) {
                             SET_CAUSE(tensor, "1.off");
                             return b;
                         }
@@ -2153,12 +2156,16 @@ static struct ggml_tensor * ggml_backend_sched_pf_input(ggml_backend_sched_t sch
     }
 
     const struct ggml_tensor * node = split->graph.nodes[0];
-    if (node->op != GGML_OP_MUL_MAT_ID || ggml_nelements(node->src[2]) < 2*node->src[0]->ne[2]) {
+    const bool moe = node->op == GGML_OP_MUL_MAT_ID && ggml_nelements(node->src[2]) >= 2*node->src[0]->ne[2];
+    if (!moe && node->op != GGML_OP_MUL_MAT) {
         return NULL;
     }
 
     for (int i = 0; i < split->n_inputs; i++) {
         struct ggml_tensor * input = split->inputs[i];
+        if (!moe && !(input->flags & GGML_TENSOR_FLAG_STREAM)) {
+            continue;
+        }
         if (input->buffer && ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                 ggml_backend_buffer_is_host(input->buffer) && node->src[0] == tensor_copy(input, split->backend_id, sched->cur_copy)) {
             return input;
@@ -2222,6 +2229,7 @@ static void ggml_backend_sched_pf_free_slots(ggml_backend_sched_t sched) {
     sched->pf_buf       = NULL;
     sched->pf_ctx       = NULL;
     sched->pf_all       = NULL;
+    sched->pf_ahead     = NULL;
     sched->pf_slot_size = 0;
     for (int s = 0; s < GGML_SCHED_MAX_PREFETCH; s++) {
         sched->pf_slot[s]         = NULL;
@@ -2615,7 +2623,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             for (int i = 0; i < sched->n_splits; i++) {
                 const struct ggml_cgraph & g = splits[i].graph;
                 for (int n = 0; n < g.n_nodes; n++) {
-                    if (g.nodes[n]->op != GGML_OP_MUL_MAT_ID) {
+                    if (g.nodes[n]->op != GGML_OP_MUL_MAT_ID && g.nodes[n]->op != GGML_OP_MUL_MAT) {
                         continue;
                     }
                     for (size_t k = 0; k < pf_splits.size(); k++) {
@@ -2665,7 +2673,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     size_t pf_next = 0;
     if (!pf_splits.empty()) {
-        pf_upload(0);
+        if (sched->pf_ahead != ggml_backend_sched_pf_input(sched, &splits[pf_splits[0]])) {
+            pf_upload(0);
+        }
+        sched->pf_ahead = NULL;
     }
 
     // a split whose inputs were copied before the previous split finished (see ggml_backend_sched_overlap_head)
@@ -2991,6 +3002,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             // after the launch: an upload from pageable memory blocks the host until it is done
             if (++pf_next < pf_splits.size()) {
                 pf_upload(pf_next);
+            } else {
+                // the next graph most likely starts with the same streamed weight, upload it during the rest of this one
+                const struct ggml_tensor * first = ggml_backend_sched_pf_input(sched, &splits[pf_splits[0]]);
+                if (first->flags & GGML_TENSOR_FLAG_STREAM) {
+                    pf_upload(0);
+                    sched->pf_ahead = first;
+                }
             }
         }
 

@@ -19,6 +19,7 @@ set(LLAMA_CORE_SOURCES
     llama-expert-heatmap.cpp
     llama-expert-hotstore.cpp
     llama-expert-tier.cpp
+    llama-weight-tier.cpp
     llama-grammar.cpp
     llama-graph.cpp
     llama-hparams.cpp

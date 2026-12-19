@@ -1229,12 +1229,19 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 
     // attempt to reduce false-sharing (does not seem to make a difference)
-    // 16 * 2, accounting for mmla kernels
-    float tmp[32];
+    // 16 * 4, accounting for mmla kernels (2 columns) and ternary kernels (4 columns)
+    float tmp[64];
+
+#if defined(GGML_VEC_DOT_TERNARY_X4)
+    const bool ternary_x4 = (type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PTQ1_0) && num_rows_per_vec_dot == 1;
+#else
+    const bool ternary_x4 = false;
+#endif
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
+            int64_t ncols = num_rows_per_vec_dot;
+            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += ncols) {
                 const int64_t i13 = (ir1 / (ne12 * ne1));
                 const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
                 const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
@@ -1264,18 +1271,29 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //}
 
                 int64_t ir0 = iir0;
-#if defined(GGML_VEC_DOT_PQ2_0_X4)
-                if (type == GGML_TYPE_PQ2_0 && num_rows_per_vec_dot == 1) {
+                if (ternary_x4) {
+                    // decode the weights once for up to 4 columns of the same matrix
+                    ncols = MIN(MIN(4, ne1 - i11), MIN(iir1 + blck_1, ir1_end) - ir1);
+#if defined(GGML_VEC_DOT_TERNARY_X4)
                     for (; ir0 + 4 <= iir0 + blck_0 && ir0 + 4 <= ir0_end; ir0 += 4) {
-                        ggml_vec_dot_pq2_0_q8_0_x4(ne00, &tmp[ir0 - iir0], src0_row + ir0 * nb01, nb01, src1_col);
+                        if (type == GGML_TYPE_PQ2_0) {
+                            ggml_vec_dot_pq2_0_q8_0_x4(ne00, ncols, &tmp[ir0 - iir0], 16, src0_row + ir0 * nb01, nb01, src1_col, src1_col_stride);
+                        } else {
+                            ggml_vec_dot_ptq1_0_q8_0_x4(ne00, ncols, &tmp[ir0 - iir0], 16, src0_row + ir0 * nb01, nb01, src1_col, src1_col_stride);
+                        }
+                    }
+#endif
+                    for (; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
+                        for (int64_t cn = 0; cn < ncols; ++cn) {
+                            vec_dot(ne00, &tmp[cn * 16 + ir0 - iir0], 0, src0_row + ir0 * nb01, 0, src1_col + cn * src1_col_stride, 0, 1);
+                        }
                     }
                 }
-#endif
                 for (; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
                     vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 
-                for (int cn = 0; cn < num_rows_per_vec_dot; ++cn) {
+                for (int cn = 0; cn < ncols; ++cn) {
                     memcpy(&dst_col[iir0 + cn * nb1 / nb0], tmp + (cn * 16), (MIN(iir0 + blck_0, ir0_end) - iir0) * sizeof(float));
                 }
             }
