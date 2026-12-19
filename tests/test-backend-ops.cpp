@@ -13856,6 +13856,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Ternary Bonsai 27B row widths, with a row count that does not fill the last block
+    for (int64_t k : {5120, 17408}) {
+        for (ggml_type type : {GGML_TYPE_PTQ1_0, GGML_TYPE_PQ2_0}) {
+            for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 64}) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 131, n, k, {1, 1}, {1, 1}));
+            }
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(type, GGML_GLU_OP_SWIGLU, 1, 131, k,
+                false, 1, 1, false, false, true, false, {1, 1}));
+        }
+    }
+
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));

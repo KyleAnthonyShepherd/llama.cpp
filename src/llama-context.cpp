@@ -417,6 +417,10 @@ llama_context::llama_context(
     cparams.moe_cache_size = params.moe_cache_size;
 
     cparams.n_expert_prefetch = params.op_offload ? std::max(params.n_expert_prefetch, 0) : 0;
+    // streamed weights use the same slots, two let one upload run while the GPU reads the other
+    if (params.op_offload && model.n_stream_weights() > 0 && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        cparams.n_expert_prefetch = std::max(cparams.n_expert_prefetch, 2);
+    }
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -743,6 +747,8 @@ llama_context::llama_context(
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
         }
+
+        init_weight_tier();
     }
 
     // an MTP context runs only the nextn block, but the hot store is sized for every trunk
@@ -847,6 +853,11 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (weight_tier) {
+        weight_tier.reset();
+        model.weight_tier_used = false;
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -1603,6 +1614,19 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
     // Gated on an overshoot having actually happened: a refit re-slots the store, which frees
     // the buffer and re-plants every slot from host. Paying that on growths that measured
     // correctly would cost more than the ratchet does.
+    if (weight_tier) {
+        if (!is_grow) {
+            // the compute buffers only grow, a new scheduler gets them at the smaller size
+            synchronize();
+            pool_trim();
+            expert_hotstore_resized();
+            sched_need_reserve = true;
+            sched_reserve();
+        }
+        // the compute buffers have their new size now, so the rest of the free VRAM can be used
+        refit_expert_hotstore(true);
+    }
+
     if (is_grow && dropped_blind > 0 && expert_hotstore) {
         const int hot_s_before = expert_hotstore->hot_s;
 
@@ -1760,7 +1784,113 @@ bool llama_context::unspill_kv(bool force) {
     return true;
 }
 
+// VRAM to keep free next to the weights: the scratch of the CUDA backend grows during the first decodes, and WDDM pages
+// VRAM out well before it is full
+static constexpr size_t WEIGHT_TIER_MARGIN = 288ull*1024*1024;
+// weights that made room for something temporary come back as long as this much stays free
+static constexpr size_t WEIGHT_TIER_FLOOR  = 192ull*1024*1024;
+
+bool llama_context::resize_weight_tier(int n) {
+    synchronize();
+    if (!weight_tier->resize(n)) {
+        return false;
+    }
+    // the graphs have the old placement of the weights
+    expert_hotstore_resized();
+    return true;
+}
+
+// put as many of the streamed weights as fit into VRAM, see llama_weight_tier
+void llama_context::init_weight_tier() {
+    if (!model.stream_weights_auto() || model.no_alloc() || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || !backend_pf) {
+        return;
+    }
+    if (model.weight_tier_used.exchange(true)) {
+        LLAMA_LOG_WARN("%s: another context already moves the weights of this model\n", __func__);
+        return;
+    }
+
+    std::vector<int> layers;
+    std::vector<int> layers_pair;
+    for (int il = 0; il < (int) model.layers.size(); ++il) {
+        const auto & layer = model.layers[il];
+        if (layer.ffn_down && (layer.ffn_down->flags & GGML_TENSOR_FLAG_STREAM)) {
+            layers.push_back(il);
+            if (layer.ffn_gate && layer.ffn_up && (layer.ffn_gate->flags & GGML_TENSOR_FLAG_STREAM) && (layer.ffn_up->flags & GGML_TENSOR_FLAG_STREAM)) {
+                layers_pair.push_back(il);
+            }
+        }
+    }
+
+    // bit-reversed order: the first n of it are spread evenly for every n
+    auto spread = [](const std::vector<int> & v) {
+        std::vector<int> res;
+        size_t n = 1;
+        int    n_bits = 0;
+        while (n < v.size()) {
+            n *= 2;
+            n_bits++;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            size_t r = 0;
+            for (int b = 0; b < n_bits; ++b) {
+                r |= ((i >> b) & 1) << (n_bits - 1 - b);
+            }
+            if (r < v.size()) {
+                res.push_back(v[r]);
+            }
+        }
+        return res;
+    };
+
+    std::vector<llama_weight_tier::weight> weights;
+    for (int il : spread(layers)) {
+        weights.push_back({ model.layers[il].ffn_down, il, true });
+    }
+    for (int il : spread(layers_pair)) {
+        weights.push_back({ model.layers[il].ffn_gate, il, false });
+        weights.push_back({ model.layers[il].ffn_up,   il, false });
+    }
+
+    ggml_backend_t backend_gpu = nullptr;
+    for (auto & backend : backends) {
+        if (ggml_backend_get_device(backend.get()) == ggml_backend_get_device(backend_pf.get())) {
+            backend_gpu = backend.get();
+        }
+    }
+
+    for (const auto & [backend, set_n_threads] : set_n_threads_fns) {
+        set_n_threads(backend, cparams.n_threads);
+    }
+
+    synchronize();
+    // the token embeddings stay on the CPU
+    const size_t gpu_bytes = model.size() - (model.tok_embd ? ggml_nbytes(model.tok_embd) : 0);
+    weight_tier = std::make_unique<llama_weight_tier>(std::move(weights), backend_gpu, backend_cpu, gpu_bytes);
+
+    const size_t have = vram_free();
+    resize_weight_tier(weight_tier->fit(have - std::min(have, WEIGHT_TIER_MARGIN)));
+
+    sched_need_reserve = true;
+    sched_reserve();
+}
+
 int32_t llama_context::free_expert_hotstore_bytes(size_t n_bytes) {
+    if (weight_tier) {
+        // exactly n_bytes: the caller has its own margin and gives the VRAM back soon. Freed VRAM can show up late or in
+        // coarser steps, so check what is free after each step
+        const int before = weight_tier->n_resident();
+        for (int i = 0; i < 4 && n_bytes > 0 && vram_free() < n_bytes; ++i) {
+            const size_t held = weight_tier->bytes(weight_tier->n_resident());
+            if (!resize_weight_tier(weight_tier->fit(held - std::min(held, n_bytes - vram_free())))) {
+                break;
+            }
+        }
+        if (weight_tier->n_resident() < before) {
+            weight_tier_lent = std::max(weight_tier_lent, before);
+        }
+        return weight_tier->n_resident();
+    }
     if (!expert_hotstore) {
         return -1;
     }
@@ -1784,6 +1914,17 @@ int32_t llama_context::free_expert_hotstore_bytes(size_t n_bytes) {
 // Returns whether any slot was actually dropped - false means there was already room, or there
 // was nothing to give.
 bool llama_context::shrink_expert_hotstore(size_t n_bytes) {
+    if (weight_tier && n_bytes > 0) {
+        weight_tier_lent = 0; // the context has a new size
+        const size_t want = n_bytes + WEIGHT_TIER_MARGIN - WEIGHT_TIER_MARGIN/3; // the callers already add a margin
+        const size_t have = vram_free();
+        if (want <= have) {
+            return false;
+        }
+        const size_t held = weight_tier->bytes(weight_tier->n_resident());
+        return resize_weight_tier(weight_tier->fit(held - std::min(held, want - have)));
+    }
+
     if (!expert_hotstore || expert_hotstore->hot_s <= 0 || !expert_hotstore_buft || !expert_heatmap) {
         return false;
     }
@@ -1839,6 +1980,11 @@ void llama_context::expert_hotstore_resized() {
 // give up n slots without asking how much that frees - for a caller that knows it is short but
 // not by how much. Returns whether the store actually got smaller.
 bool llama_context::drop_expert_hotstore_slots(int n) {
+    if (weight_tier) {
+        weight_tier_lent = 0;
+        return resize_weight_tier(weight_tier->n_resident() - 3*n);
+    }
+
     if (!expert_hotstore || expert_hotstore->hot_s <= 0 || !expert_hotstore_buft || !expert_heatmap) {
         return false;
     }
@@ -1956,6 +2102,10 @@ ggml_backend_t llama_context::backend_gpu() const {
         }
     }
     return nullptr;
+}
+
+bool llama_context::prefetch_active() const {
+    return backend_pf && cparams.n_expert_prefetch > 0 && (cparams.n_ubatch == cparams.n_ubatch_max || model.n_stream_weights() > 0);
 }
 
 size_t llama_context::pool_trim() {
@@ -2194,6 +2344,27 @@ bool llama_context::grow_ubatch() {
 }
 
 int32_t llama_context::refit_expert_hotstore(bool reserve) {
+    if (weight_tier) {
+        const int    before = weight_tier->n_resident();
+        const size_t have   = vram_free() + weight_tier->bytes(before);
+        int          n      = weight_tier->fit(have - std::min(have, WEIGHT_TIER_MARGIN));
+
+        // Something temporary is gone: at least as many weights as before it. The CUDA scratch grows after the first fit, so
+        // less than the margin can be free by then, and the margin would keep some of these weights out for good
+        const bool back = weight_tier_lent > before && weight_tier->bytes(weight_tier_lent) + WEIGHT_TIER_FLOOR <= have;
+        if (back) {
+            n = std::max(n, weight_tier_lent);
+        }
+        weight_tier_lent = 0;
+
+        // not for one weight, the free VRAM changes by more than that on its own
+        if ((back || n >= before + 2) && resize_weight_tier(n) && reserve && !reserve_worst_case_graph()) {
+            resize_weight_tier(before);
+            reserve_worst_case_graph();
+        }
+        return weight_tier->n_resident();
+    }
+
     if (!expert_hotstore || !expert_hotstore_buft || !expert_heatmap) {
         return -1;
     }

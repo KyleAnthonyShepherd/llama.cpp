@@ -1379,6 +1379,9 @@ struct llama_model::impl {
     layer_dev dev_output = {};
     std::vector<layer_dev> dev_layer;
 
+    int32_t n_stream_weights = 0;
+    bool    stream_weights_auto = false;
+
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
@@ -1871,6 +1874,51 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // weights to stream: ffn_down of evenly spaced GPU layers, so each upload has the compute of the layers before it to hide
+    // behind (ffn_gate and ffn_up are fused into one kernel, a split between them would break that)
+    if (params.n_stream_weights != 0) {
+        ggml_backend_buffer_type_t buft = n_devices() == 1 ? ggml_backend_dev_host_buffer_type(devices[0].dev) : nullptr;
+        std::vector<std::string> names;
+        for (int il = 0; il < (int) hparams.n_layer(); ++il) {
+            const std::string name = LLM_TN(arch)(LLM_TENSOR_FFN_DOWN, "weight", il).str();
+            if (pimpl->dev_layer[il].dev != cpu_dev && ml.get_tensor_meta(name.c_str()) != nullptr) {
+                names.push_back(name);
+            }
+        }
+        if (buft == nullptr || names.empty()) {
+            LLAMA_LOG_WARN("%s: weight streaming needs one GPU with a host buffer type and dense FFN layers on it, disabled\n", __func__);
+        } else {
+            const bool   all = params.n_stream_weights < 0;
+            const size_t n   = all ? names.size() : std::min<size_t>(params.n_stream_weights, names.size());
+            for (size_t i = 0; i < n; ++i) {
+                ml.stream_weights.emplace(names[(2*i + 1)*names.size()/(2*n)], buft);
+            }
+            pimpl->n_stream_weights = (int32_t) n;
+            if (all) {
+                // the context loads them into VRAM again as far as they fit. Long contexts need more VRAM than the ffn_down
+                // have, so the gate and up of some layers can go as well
+                pimpl->stream_weights_auto = true;
+                const size_t n_pair = std::min<size_t>(16, n);
+                for (size_t i = 0; i < n_pair; ++i) {
+                    const std::string & down = names[(2*i + 1)*n/(2*n_pair)];
+                    int il = -1;
+                    GGML_ASSERT(sscanf(down.c_str(), "blk.%d.", &il) == 1);
+                    const std::string gate = LLM_TN(arch)(LLM_TENSOR_FFN_GATE, "weight", il).str();
+                    const std::string up   = LLM_TN(arch)(LLM_TENSOR_FFN_UP,   "weight", il).str();
+                    const ggml_tensor * t_down = ml.get_tensor_meta(down.c_str());
+                    const ggml_tensor * t_gate = ml.get_tensor_meta(gate.c_str());
+                    const ggml_tensor * t_up   = ml.get_tensor_meta(up.c_str());
+                    if (t_gate && t_up && ggml_nbytes(t_gate) == ggml_nbytes(t_down) && ggml_nbytes(t_up) == ggml_nbytes(t_down)) {
+                        ml.stream_weights.emplace(gate, buft);
+                        ml.stream_weights.emplace(up,   buft);
+                    }
+                }
+            }
+            LLAMA_LOG_INFO("%s: %zu FFN weights in pinned host memory%s\n", __func__, ml.stream_weights.size(),
+                    all ? ", loaded into VRAM as far as they fit" : ", streamed to the GPU");
+        }
+    }
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -2454,8 +2502,9 @@ void llama_model_base::load_tensors_hadamard() {
 
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(weight->buffer);
             // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
+            // a streamed weight is in host memory, but its transform runs on the GPU
             if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
-                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || (weight->flags & GGML_TENSOR_FLAG_STREAM)) {
                     buft = ggml_backend_dev_buffer_type(dev);
                 }
             }
@@ -2618,6 +2667,14 @@ const float * llama_model::tensor_split() const {
 
 int32_t llama_model::kv_cpu_layers() const {
     return params.kv_cpu_layers;
+}
+
+bool llama_model::stream_weights_auto() const {
+    return pimpl->stream_weights_auto;
+}
+
+int32_t llama_model::n_stream_weights() const {
+    return pimpl->n_stream_weights;
 }
 
 size_t llama_model::kv_spill_margin() const {
@@ -3632,6 +3689,7 @@ llama_model_params llama_model_default_params() {
         /*.tensor_buft_overrides       =*/ nullptr,
         /*.n_gpu_layers                =*/ -1,
         /*.kv_cpu_layers               =*/ 0,
+        /*.n_stream_weights            =*/ 0,
         /*.kv_spill_margin             =*/ 96,
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,

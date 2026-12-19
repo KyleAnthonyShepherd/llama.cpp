@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -1007,6 +1008,10 @@ struct llama_model {
 
     uint32_t n_gpu_layers() const;
     int32_t  kv_cpu_layers() const; // see llama_model_params::kv_cpu_layers
+    bool     stream_weights_auto() const; // the context moves the streamed weights in and out of VRAM, see llama_weight_tier
+    // set while a context has a llama_weight_tier, only one can move the weights
+    mutable std::atomic<bool> weight_tier_used { false };
+    int32_t  n_stream_weights() const; // number of weights that the GPU reads from host memory, see llama_model_params::n_stream_weights
     size_t   kv_spill_margin() const; // bytes, see llama_model_params::kv_spill_margin. Includes vram_reserve
     llama_split_mode split_mode() const;
     bool no_alloc() const;

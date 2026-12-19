@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-expert-heatmap.h"
 #include "llama-expert-hotstore.h"
+#include "llama-weight-tier.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
@@ -490,10 +491,9 @@ private:
     // the context passed as ctx_other, whatever the arch does with it
     llama_context * ctx_sibling = nullptr;
 
-    // the prefetch slots exist only while the compute buffers are sized for the large ubatch
-    bool prefetch_active() const {
-        return backend_pf && cparams.n_expert_prefetch > 0 && cparams.n_ubatch == cparams.n_ubatch_max;
-    }
+    // the expert prefetch slots exist only while the compute buffers are sized for the large ubatch,
+    // streamed weights need the slots at every batch size
+    bool prefetch_active() const;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;
@@ -519,6 +519,16 @@ private:
 
     std::unique_ptr<llama_expert_heatmap> expert_heatmap;
     std::unique_ptr<llama_expert_hotstore> expert_hotstore;
+
+    // dense models: FFN weights that move between VRAM and host memory (--stream-weights auto). The hot store functions
+    // (shrink, drop, refit) work on it when there is no hot store
+    std::unique_ptr<llama_weight_tier> weight_tier;
+
+    // weights in VRAM before free_expert_hotstore_bytes() made room for something temporary, 0 after the next refit
+    int weight_tier_lent = 0;
+
+    void init_weight_tier();
+    bool resize_weight_tier(int n);
 
     // what the last context growth had to find in VRAM, so refit_expert_hotstore() can leave
     // room for the next one instead of handing slots straight back. 0 until one is measured.
