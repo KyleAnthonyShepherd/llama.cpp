@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // whether ggml_cuda_flash_attn_ext runs dst with the vector kernel compiled for its K/V types
 bool ggml_cuda_flash_attn_ext_uses_vec(int device, const ggml_tensor * dst);

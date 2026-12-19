@@ -1,6 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 
 // dst may be written over src by a kernel that reads each element before writing the same element:
 // no overlap, or the same contiguous layout at the same address

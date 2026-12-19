@@ -25,6 +25,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+struct llama_weight_scales;
 
 struct llama_memory_context_i;
 
@@ -50,13 +51,11 @@ enum llm_graph_type {
 enum llm_fused_op {
     LLM_FUSED_OP_FLASH_ATTN,
     LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
-    LLM_FUSED_OP_GDN_AR,
-    LLM_FUSED_OP_GDN_CH,
-    LLM_FUSED_OP_LIGHTNING_INDEXER,
     LLM_FUSED_OP_DSV4_HC_PRE,
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_CONV_2D_DW,
 };
 
 enum llm_ffn_op_type : int {
@@ -188,7 +187,8 @@ public:
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
-    ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch]
+    ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
+    ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
 
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;
@@ -290,6 +290,44 @@ public:
     const uint32_t n_outputs;
 };
 
+// random expert ids for the MoE GEMMs, for benchmarks only (env: LLAMA_MOE_RANDOM_ROUTING)
+class llm_graph_input_moe_ids : public llm_graph_input_i {
+public:
+    llm_graph_input_moe_ids(int64_t n_expert) : n_expert(n_expert) {}
+    virtual ~llm_graph_input_moe_ids() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * ids = nullptr; // I32 [n_expert_used_max, n_tokens]
+
+    const int64_t n_expert;
+};
+
+// max number of spans pooled in one ubatch
+#define LLAMA_MAX_POOL_SPANS 64
+
+// max number of spans (questions and options) read by a decision head in one ubatch
+// the head is sized for this many spans, its compute buffer grows with n_tokens * n_spans
+#define LLAMA_MAX_DECISION_SPANS 1024
+
+// true if the context pools spans instead of sequences
+bool llm_graph_pools_spans(const llama_cparams & cparams);
+
+// max spans accepted in one ubatch, one of the limits above
+uint32_t llm_graph_n_spans_max(const llama_cparams & cparams);
+
+// number of spans a graph for a ubatch of n_tokens is sized for
+// at most n_tokens, since a span has 1 token or more
+uint32_t llm_graph_n_spans(const llama_cparams & cparams, uint32_t n_tokens);
+
+// number of pooled rows, fixed when pooling spans to avoid a realloc
+int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch);
+
+// the spans to pool, empty if pooling per sequence
+std::vector<llama_ubatch_span> llm_graph_pooling_spans(const llama_cparams & cparams, const llama_ubatch & ubatch);
+
 class llm_graph_input_mean : public llm_graph_input_i {
 public:
     llm_graph_input_mean(const llama_cparams & cparams) : cparams(cparams) {}
@@ -324,10 +362,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    // fill the input tensors from the given recurrent context. The hybrid
-    // input wrappers own an inner llm_graph_input_rs but track the current
-    // memory context themselves, so they pass it in explicitly.
-    void set_input_rs(const llama_memory_recurrent_context * mctx_cur, const llama_ubatch * ubatch);
+    // the reuse check against the given recurrent context: the hybrid input wrappers own an
+    // inner llm_graph_input_rs but track the current memory context themselves
     bool can_reuse_rs(const llama_memory_recurrent_context * mctx_cur, const llm_graph_params & params);
 
     ggml_tensor * s_copy;  // I32 [n_rs]
@@ -337,17 +373,31 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
-    // GDN rows mode only (see build_rs_write_rows): I64 [n_write*n_seqs]
-    // cache-row indices for the snapshot SET_ROWS scatter; created lazily,
-    // shared across recurrent layers
-    ggml_tensor * s_write_rows = nullptr;
-    int64_t       s_write_K    = 0;
+    // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
+    bool          has_rep  = false;
+    int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
+    int64_t       n_pend   = 0;       // pending slots per seq
+    int64_t       n_rep_stride = 1;
+    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
+    ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
+
+    // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers
+    ggml_tensor * rep_cols_r = nullptr;
+    ggml_tensor * rep_cols_p = nullptr;
+
+    void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
 
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+
+    // the states are read from the cache, see llama_memory_recurrent_context::get_rs_in_place
+    bool rs_in_place;
+
+    // rows to gather, shared by all layers; empty when rs_in_place
+    ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -830,17 +880,6 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
-    // [base, swa] device copies, made once per graph
-    ggml_tensor * self_rel_pos_dev[2] = { nullptr, nullptr };
-    ggml_tensor * self_kq_mask_dev[2] = { nullptr, nullptr };
-
-    // [base, swa] K/V cells of the banded attention, 0 = dense
-    uint32_t n_kv_banded[2] = { 0, 0 };
-    bool     banded         = false;
-
-    // [base, swa] I32 [n_kv_banded]: the cells in position order when the K/V rows are gathered, else null
-    ggml_tensor * self_banded_idxs[2] = { nullptr, nullptr };
-
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -894,7 +933,6 @@ struct llama_vocab_subset {
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
-    llama_hparams hparams;
     llama_cparams cparams;
 
     llama_ubatch ubatch; // note: intentionally make a copy
@@ -910,12 +948,11 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
-    const llama_prec_policy * prec_policy = nullptr;
-
-    const llama_hadamard * hdmd = nullptr;
-
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
+    ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
+    ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1021,6 +1058,8 @@ struct llm_graph_params {
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
+            h_nextn_dev   == other.h_nextn_dev   &&
+            h_nextn_src   == other.h_nextn_src   &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1045,6 +1084,7 @@ public:
     ggml_tensor * get_logits()      const { return t_logits; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
+    ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
@@ -1053,6 +1093,8 @@ public:
     ggml_context * get_ctx() const { return ctx_compute.get(); }
 
     int64_t get_max_nodes() const;
+
+    void set_max_nodes(int64_t max_nodes);
 
     void reset();
 
@@ -1084,6 +1126,7 @@ public:
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
+    ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
     ggml_tensor * t_chain       = nullptr; // I32 [n_tokens] tokens drafted by an MTP chain graph
 
@@ -1096,6 +1139,10 @@ public:
 
     std::vector<std::pair<int, ggml_tensor *>> moe_sel_experts;
     std::vector<std::pair<int, ggml_tensor *>> moe_sel_x; // PROBE LLAMA_EXPERT_X_DUMP: router inputs
+    std::vector<ggml_tensor *> t_sampling_all;
+
+    // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
+    std::vector<ggml_tensor *> t_moe_ids;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;
@@ -1105,13 +1152,14 @@ public:
     ggml_context_ptr ctx_compute;
 
     // memory buffers used to evaluate the model
-    std::vector<uint8_t> buf_compute_meta;
+    std::unique_ptr<uint8_t[]> buf_compute_meta;
+    size_t buf_compute_meta_size = 0;
 
     ggml_cgraph * gf;
 
+private:
     int64_t max_nodes;
 
-private:
     // keep a copy of the previous graph parameters
     // we will use this to determine whether the graph can be reused by comparing them with the new parameters
     // note: these are updated after constructing the new graph
@@ -1147,6 +1195,8 @@ struct llm_graph_context {
     const llama_hparams & hparams;
     const llama_cparams & cparams;
     const llama_ubatch  & ubatch;
+
+    const llama_prec_policy & prec_policy;
 
     const int64_t n_embd;
     const int64_t n_layer;
@@ -1188,12 +1238,13 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
-    const llama_prec_policy * prec_policy;
-
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;
     ggml_tensor * layer_inp_src;
+    ggml_tensor * h_nextn_dev;
+    ggml_tensor * h_nextn_src;
+    const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1234,20 +1285,27 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
-    // do mat_mul, while optionally apply lora and per-tensor scale
+    // scale tensor of a weight, nullptr if it has none
+    ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
+    ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
-              ggml_tensor * cur,
-              ggml_tensor * w_s = nullptr) const;
+              ggml_tensor * cur) const;
 
-    // do mat_mul_id, while optionally apply lora and per-expert scale
-    // if slots is set, the experts are read from the MoE cache at these slots (see build_moe_cache_slots)
+    // do mat_mul_id, while optionally apply lora and the weight scale
+    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
-              ggml_tensor * w_s   = nullptr,
-              ggml_tensor * slots = nullptr) const;
+              ggml_tensor * slots  = nullptr,
+                     bool   cached = true,
+                      int   il     = -1) const;
+
+    // set the precisions of a MUL_MAT_ID with the experts w
+    void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
@@ -1289,13 +1347,10 @@ struct llm_graph_context {
              ggml_tensor * cur,
              ggml_tensor * up,
              ggml_tensor * up_b,
-             ggml_tensor * up_s,
              ggml_tensor * gate,
              ggml_tensor * gate_b,
-             ggml_tensor * gate_s,
              ggml_tensor * down,
              ggml_tensor * down_b,
-             ggml_tensor * down_s,
              ggml_tensor * act_scales,
          llm_ffn_op_type   type_op,
        llm_ffn_gate_type   type_gate,
@@ -1318,9 +1373,6 @@ struct llm_graph_context {
                      int   il,
              ggml_tensor * probs_in = nullptr,
              ggml_tensor * gate_up_exps = nullptr,
-             ggml_tensor * up_exps_s = nullptr,
-             ggml_tensor * gate_exps_s = nullptr,
-             ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
@@ -1346,21 +1398,9 @@ struct llm_graph_context {
              ggml_tensor * probs_in = nullptr,
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * gate_up_exps_b = nullptr,
-             ggml_tensor * up_exps_s = nullptr,
-             ggml_tensor * gate_exps_s = nullptr,
-             ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
-
-    // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
-    ggml_tensor * build_moe_cache_slots(
-             ggml_tensor * selected_experts,
-             ggml_tensor * up_exps,
-             ggml_tensor * gate_exps,
-             ggml_tensor * down_exps,
-             ggml_tensor * gate_up_exps,
-                     int   il) const;
 
     //
     // inputs
@@ -1368,6 +1408,11 @@ struct llm_graph_context {
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+
+    // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
+    // or uploaded from ubatch.embd_state
+    ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
+
     ggml_tensor * build_inp_pos() const;
 
     // applies the RoPE of layer il, cur is returned as is if the layer has none
@@ -1379,6 +1424,7 @@ struct llm_graph_context {
     ggml_tensor * build_inp_out_ids() const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
+    ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
 
     ggml_tensor * build_inp_cross_embd() const;
     ggml_tensor * build_inp_pos_bucket_enc() const;
@@ -1393,14 +1439,17 @@ struct llm_graph_context {
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v,       // [n_embd_head_v, n_head_v, n_tokens] (v_trans = false)
-            ggml_tensor * kq_b,
             ggml_tensor * kq_mask,
             ggml_tensor * kv_rows, // [n_kv, n_stream], k and v are shared by the streams
+            ggml_tensor * bias,    // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
+            ggml_tensor * bias_idxs,
             ggml_tensor * sinks,   // [n_head_q]
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * k_scale = nullptr,
+            ggml_tensor * v_scale = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1408,7 +1457,6 @@ struct llm_graph_context {
             llm_graph_input_attn_no_cache * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1424,7 +1472,6 @@ struct llm_graph_context {
             llm_graph_input_attn_kv * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1432,14 +1479,14 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * mask = nullptr) const;
 
     // attention for rows [row0, row0 + n_rows) of the ubatch: stores their K/V and attends with their mask rows
     // used to run parts of the ubatch one after another in one graph (MTP draft chain)
     ggml_tensor * build_attn_rows(
             llm_graph_input_attn_kv * inp,
             ggml_tensor * wo,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_rows]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_rows]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_rows]
@@ -1448,12 +1495,11 @@ struct llm_graph_context {
                 int64_t   row0,
                 int64_t   n_rows) const;
 
-    // greedy token id of build_lora_mm(w, cur, w_s) for one row of cur; with a reduced draft head
+    // greedy token id of build_lora_mm(w, cur) for one row of cur; with a reduced draft head
     // (vsub) the argmax runs over the scored ids only, not over the scattered full vocab
     ggml_tensor * build_lora_mm_argmax(
               ggml_tensor * w,
-              ggml_tensor * cur,
-              ggml_tensor * w_s) const;
+              ggml_tensor * cur) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 
@@ -1461,7 +1507,6 @@ struct llm_graph_context {
             llm_graph_input_attn_k * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1481,7 +1526,6 @@ struct llm_graph_context {
             llm_graph_input_attn_k_dsa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1498,6 +1542,12 @@ struct llm_graph_context {
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
 
+    // kq_mask with only the cells named by top_k left visible, for sparse attention
+    ggml_tensor * build_top_k_mask(
+            ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
+            ggml_tensor * top_k,   // [n_top, n_tokens]
+                    int   il) const;
+
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;
@@ -1507,7 +1557,6 @@ struct llm_graph_context {
             llm_graph_input_attn_kv_iswa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] optional
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens] optional
@@ -1525,7 +1574,6 @@ struct llm_graph_context {
             llm_graph_input_attn_k_iswa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] optional
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens] optional
@@ -1541,7 +1589,6 @@ struct llm_graph_context {
             llm_graph_input_attn_cross * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
@@ -1560,6 +1607,7 @@ struct llm_graph_context {
     //       when moving, avoid passing `ggml_cgraph` - only pass `ggml_context`. would likely need to split the
     //         implementation in 2 separate methods. the goal is to avoid calling `ggml_build_forward_expand` in
     //         `llama_memory_recurrent`
+    // note: same rules as the build_rs overload below (readers before the store, one call per state tensor per graph)
     ggml_tensor * build_rs(
             ggml_tensor * s,
             ggml_tensor * state_copy,
@@ -1570,37 +1618,23 @@ struct llm_graph_context {
                uint32_t   rs_head,
                uint32_t   rs_size,
                 int32_t   rs_zero,
-            const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
+            const llm_graph_get_rows_fn & get_state_rows = nullptr,
+                   bool   in_place = false,
+                   bool   from_cache = true) const;
 
     llm_graph_input_rs * build_rs_inp() const;
 
+    // the returned states can be a view of the cache, so callers must follow 2 rules:
+    // - expand every reader of the returned tensor before the store into s (the rwkv token shift gets this only from the expand order)
+    // - call it once per state tensor per graph: a second call would gather rows that the first already moved into [head, head + n_seqs)
     ggml_tensor * build_rs(
             llm_graph_input_rs * inp,
             ggml_tensor * s,
                 int32_t   state_size,
                 int32_t   n_seqs,
-            const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
+            const llm_graph_get_rows_fn & get_state_rows = nullptr,
+                   bool   gathered = false) const; // gathered: always read a copy, never the cache
 
-    // like build_rs, but WITHOUT the main per-seq state gather: performs the
-    // rs_zero clear and the extra-states relocation, then returns the 2D
-    // (state_size, n_rows) cache view. For consumers that read per-seq state
-    // rows directly via inp->s_copy_main (e.g. ggml_gated_delta_net_rows),
-    // saving a get_rows per layer per decode.
-    ggml_tensor * build_rs_cache_view(
-            llm_graph_input_rs * inp,
-            ggml_tensor * s,
-                int32_t   state_size,
-                int32_t   n_seqs) const;
-
-    // I64 cache-row indices for the rows-mode snapshot scatter: row of
-    // (slot s, seq i) = s*mem_size + head + i, matching the strided-cpy
-    // destination of the legacy gathered path. Created lazily on the shared
-    // rs input and reused by every recurrent layer of the graph.
-    ggml_tensor * build_rs_write_rows(
-            llm_graph_input_rs * inp,
-                int64_t   K,
-                int64_t   n_seq_tokens,
-                int64_t   n_seqs) const;
     // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
     // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch
     void build_conv_state_store(
@@ -1633,20 +1667,17 @@ struct llm_graph_context {
             uint32_t extent,
             uint32_t extent_swa) const;
 
-    // kq_b is added to the KQ mask, after the KQ scale
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * wo_s,
             ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
-            ggml_tensor * kq_b,  // [n_kv, n_rows, n_head_q, n_stream]
+            ggml_tensor * bias, // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
-                    int   il,
-                int64_t   i_row = 0) const; // first mask row of q_cur and kq_b
+                    int   il) const;
 
     //
     // pooling
@@ -1673,6 +1704,9 @@ struct llm_graph_context {
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;
+
+    // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
+    void build_h_nextn_dev() const;
 
     //
     // dense (out)

@@ -1,6 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 
 // Fused SiTU gate, the chain over the two halves g, u of a gate_up product (views into the same tensor)
 //   a = sa1*tanh(sa0*g + ba0) + ba1, b = sb1*tanh(sb0*u + bb0) + bb1     (SCALE, TANH, SCALE)

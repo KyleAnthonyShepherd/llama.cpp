@@ -1,6 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 
 // Fused depth mix (attention over earlier block outputs), the chain after normed = rms_norm(x) [ncols, 1, T]
 // (the RMS_NORM stays its own op):

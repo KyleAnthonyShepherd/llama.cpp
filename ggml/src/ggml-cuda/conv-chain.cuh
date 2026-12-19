@@ -1,6 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 
 // Fused causal short convolution with a residual, the chain
 //   x   = concat(past, transpose(cur), 0)                         (CONCAT; past: the last n_conv - 1 inputs per sequence)

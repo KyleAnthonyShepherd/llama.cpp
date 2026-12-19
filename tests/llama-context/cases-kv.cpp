@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -474,6 +475,29 @@ struct case_state_restore_failure : ctx_test {
 
                 return nread == 0;
             }},
+            { "device", [&]() {
+                std::vector<uint8_t> state(llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                GGML_ASSERT(llama_state_seq_get_data_ext(ctx.get(), state.data(), state.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) == state.size());
+                llama_memory_seq_rm(mem, 0, -1, -1);
+
+                // the state starts with the magic and the source seq_id; the seq_id selects the stored device data
+                const llama_seq_id seq_id_unknown = 3;
+
+                std::vector<std::vector<uint8_t>> inputs(5, state);
+                inputs[0][0] ^= 0xff;
+                inputs[1].resize(sizeof(uint32_t) / 2);
+                inputs[2].resize(sizeof(uint32_t) + sizeof(llama_seq_id) / 2);
+                memcpy(inputs[3].data() + sizeof(uint32_t), &seq_id_unknown, sizeof(seq_id_unknown));
+                inputs[4].resize(sizeof(uint32_t) + sizeof(llama_seq_id) + 1);
+
+                for (const auto & data : inputs) {
+                    if (llama_state_seq_set_data_ext(ctx.get(), data.data(), data.size(), 0, LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }},
         };
 
         for (const auto & [name, restore_failed] : sub_cases) {
@@ -557,8 +581,10 @@ struct case_state_rotation : ctx_test {
                 break;
             }
 
+            const uint64_t id = llama_state_seq_compat_id(src.get());
             llama_token token = 0;
-            if (llama_decode(src.get(), llama_batch_get_one(&token, 1))) {
+            common_batch batch = common_batch_get_one(src.get(), &token, 1);
+            if (llama_process(src.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
                 TLOG_ERR("%s: failed to decode a token\n", __func__);
                 success = false;
                 break;
@@ -574,7 +600,8 @@ struct case_state_rotation : ctx_test {
             }
 
             auto matching = make_context(types.first, types.second, false);
-            if (!matching || !set_seq_state(matching.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            if (!matching || llama_state_seq_compat_id(src.get()) != id || llama_state_seq_compat_id(matching.get()) != id ||
+                    !set_seq_state(matching.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
                 TLOG_ERR("%s: failed to restore a matching rotation\n", __func__);
                 success = false;
                 break;
@@ -587,7 +614,13 @@ struct case_state_rotation : ctx_test {
                 break;
             }
             // a model that does not use attention rotation accepts the mismatched restore
-            if (set_seq_state(mismatched.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            const bool compatible = llama_state_seq_compat_id(mismatched.get()) == id;
+            if (set_seq_state(mismatched.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state) != compatible) {
+                TLOG_ERR("%s: state compatibility id disagrees with restore\n", __func__);
+                success = false;
+                break;
+            }
+            if (compatible) {
                 TLOG_TRC("%s: state restored into rotation-disabled context, model does not use attention rotation\n", __func__);
             }
         }
@@ -874,6 +907,11 @@ struct case_grow : ctx_test {
         for (llama_context * ctx : { ctx_grow, ctx_ref }) {
             CTX_REQUIRE(decode_gen(ctx, n_vocab, 0, 0, n_prompt) && decode_gen(ctx, n_vocab, 1, 0, n_prompt),
                     "prompt decode failed");
+        }
+        // a cache that applies one sliding window to every layer (moshi) reuses the cells past the window: it never fills
+        if (llama_n_ctx(ctx_grow) <= n_small && llama_model_n_swa(mr.model) > 0 &&
+                (uint32_t) llama_model_n_swa(mr.model) < n_small && llama_model_n_layer_swa(mr.model) == 0) {
+            return case_result::skip("the cache keeps one sliding window, it does not need to grow");
         }
         CTX_REQUIRE(llama_n_ctx(ctx_grow) > n_small, "the cache did not grow, n_ctx = " + std::to_string(llama_n_ctx(ctx_grow)));
 
