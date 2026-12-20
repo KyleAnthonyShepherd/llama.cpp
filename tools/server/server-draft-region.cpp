@@ -4,6 +4,7 @@
 #include "speculative.h"
 
 #include <algorithm>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>

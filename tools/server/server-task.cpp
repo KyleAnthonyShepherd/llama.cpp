@@ -597,6 +597,8 @@ static const char * responses_incomplete_reason(stop_type stop) {
         case STOP_TYPE_LIMIT_CONTEXT:     return "context_limit";
         case STOP_TYPE_LIMIT_INDENTATION: return "indentation_limit";
         case STOP_TYPE_LIMIT_TIME:        return "time_limit";
+        case STOP_TYPE_CTX_LIMIT:         return "context_limit";
+        case STOP_TYPE_REPETITION:        return "repetition";
         case STOP_TYPE_NONE:
         case STOP_TYPE_EOS:
         case STOP_TYPE_WORD:              return nullptr;
