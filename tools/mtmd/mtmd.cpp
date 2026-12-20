@@ -1005,6 +1005,13 @@ struct mtmd_context {
         if (models.gen_a) {
             ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
         }
+        for (size_t i = 0; i < backends->ptrs.size(); ++i) {
+            const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
+            if (size > 1) {
+                LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
+            }
+        }
         // lazy mode: the warmups above reserved the buffers to measure them, an idle encoder does not keep them
         backends->compute_release();
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN && !no_alloc) {
@@ -1021,13 +1028,6 @@ struct mtmd_context {
             tiny_voca_prosody .reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.prosody.",  g::n_prosody_layer));
             tiny_voca_acoustic.reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.acoustic.", g::n_acoustic_layer));
             tiny_voca_flash_attn = ctx_params.flash_attn_type;
-        }
-        for (size_t i = 0; i < backends->ptrs.size(); ++i) {
-            const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
-            if (size > 1) {
-                LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
-                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
-            }
         }
 
         // if both vision and audio mmproj are present, we need to validate their n_embd

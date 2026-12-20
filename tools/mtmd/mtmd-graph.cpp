@@ -580,22 +580,26 @@ ggml_tensor * mtmd_graph::build_attn(
     ggml_tensor * cur;
 
     if (flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED) {
-        ggml_tensor * k = k_cur->type == GGML_TYPE_F16 ? k_cur : ggml_cast(ctx0, k_cur, GGML_TYPE_F16);
-        ggml_tensor * v = v_cur->type == GGML_TYPE_F16 ? v_cur : ggml_cast(ctx0, v_cur, GGML_TYPE_F16);
+        // the zeros change neither KQ nor the first 72 output columns, and kq_scale stays 1/sqrt(72)
+        const int64_t d_head_v = v_cur->ne[0];
+        const bool    pad_72   = fa_pad_72 && q->ne[0] == 72 && k_cur->ne[0] == 72 && d_head_v == 72;
+
+        ggml_tensor * qf = q;
+        ggml_tensor * k  = k_cur;
+        ggml_tensor * v  = v_cur;
+        if (pad_72) {
+            // PAD takes F32 only, so pad before the cast to F16
+            qf = ggml_pad(ctx0, qf, 8, 0, 0, 0);
+            k  = ggml_pad(ctx0, k->type == GGML_TYPE_F32 ? k : ggml_cast(ctx0, k, GGML_TYPE_F32), 8, 0, 0, 0);
+            v  = ggml_pad(ctx0, v->type == GGML_TYPE_F32 ? v : ggml_cast(ctx0, v, GGML_TYPE_F32), 8, 0, 0, 0);
+        }
+
+        k = k->type == GGML_TYPE_F16 ? k : ggml_cast(ctx0, k, GGML_TYPE_F16);
+        v = v->type == GGML_TYPE_F16 ? v : ggml_cast(ctx0, v, GGML_TYPE_F16);
         k = ggml_permute(ctx0, k, 0, 2, 1, 3);
         v = ggml_permute(ctx0, v, 0, 2, 1, 3);
         // mask must be f16 here, use build_inp_attn_mask()
         GGML_ASSERT(!kq_mask || kq_mask->type == GGML_TYPE_F16);
-
-        // the zeros change neither KQ nor the first 72 output columns, and kq_scale stays 1/sqrt(72)
-        ggml_tensor * qf = q;
-        const int64_t d_head_v = v->ne[0];
-        const bool    pad_72   = fa_pad_72 && q->ne[0] == 72 && k->ne[0] == 72 && d_head_v == 72;
-        if (pad_72) {
-            qf = ggml_pad(ctx0, qf, 8, 0, 0, 0);
-            k  = ggml_pad(ctx0, k,  8, 0, 0, 0);
-            v  = ggml_pad(ctx0, v,  8, 0, 0, 0);
-        }
 
         cur = ggml_flash_attn_ext(ctx0, qf, k, v, kq_mask, kq_scale, 0.0f, 0.0f);
         ggml_prec_set_acc(cur, GGML_PREC_F32);
