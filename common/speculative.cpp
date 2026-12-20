@@ -2091,6 +2091,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
     bool    dev_chain     = false;   // --spec-draft-chain: all draft steps in one decode
     bool    merge_catchup = false;   // the catch-up rows go out with the first draft step (one sequence)
+    bool    pos_jump      = false;   // M-RoPE: positions jump forward after media
 
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
@@ -2175,6 +2176,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+
+        const llama_rope_type rope_type = llama_model_rope_type(llama_get_model(ctx_tgt));
+        pos_jump = rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE;
+
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
@@ -2250,6 +2255,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id) + 1;
     }
 
+    // true if rows that start at pos can go next into the draft cache of seq_id
+    bool draft_continues(llama_seq_id seq_id, llama_pos pos) const {
+        const llama_pos p_next = draft_pos_next(seq_id);
+        return pos == p_next || (pos_jump && pos > p_next);
+    }
+
     // write the kept catch-up rows of seq_id below pos_end with a plain catch-up decode, drop the rest
     // rows the draft cache already holds, or that do not continue it, are stale (restored slot, context shift)
     bool flush_kept(llama_seq_id seq_id, llama_pos pos_end) {
@@ -2265,7 +2276,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         while (n < kr.pos.size() && kr.pos[n] < pos_end) {
             n++;
         }
-        if (n > i0 && kr.pos[i0] != p_next) {
+        if (n > i0 && !draft_continues(seq_id, kr.pos[i0])) {
             n = i0;
         }
 
@@ -2301,14 +2312,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         auto * ctx_dft = this->params.ctx_dft;
-        const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        const llama_pos pos_max     = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        const llama_pos pos_max_tgt = llama_memory_seq_pos_max(llama_get_memory(this->params.ctx_tgt), seq_id);
 
-        if (pos_max < N - 1 && !is_mem_shared) {
-            SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
+        // positions and token counts differ after media, so compare with the target cache
+        if (pos_max < pos_max_tgt && !is_mem_shared) {
+            SPC_WRN("ctx_dft pos_max=%d < ctx_tgt pos_max=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / output flag on every prompt position?). "
                     "Drafts may degrade.\n",
-                    (int) pos_max, N - 1);
+                    (int) pos_max, (int) pos_max_tgt);
         }
     }
 
@@ -2564,7 +2577,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // the kept catch-up goes in front, if it ends right before the first drafted position
         auto & kr = kept[seq];
         size_t n_catch = kr.pos.size();
-        if (n_catch > 0 && (kr.pos.back() + 1 != dp.pos0 || kr.pos.front() != draft_pos_next(seq) ||
+        if (n_catch > 0 && (kr.pos.back() + 1 != dp.pos0 || !draft_continues(seq, kr.pos.front()) ||
                             (int32_t) n_catch + n > (int32_t) llama_n_batch(params.ctx_dft))) {
             if (!flush_kept(seq, dp.pos0)) {
                 return true;
@@ -2650,7 +2663,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
                 const auto & dp = dparams[seq_id];
-                if (seq_id == seq_merge && kr.pos.back() + 1 == dp.pos0 && kr.pos.front() == draft_pos_next(seq_id) &&
+                if (seq_id == seq_merge && kr.pos.back() + 1 == dp.pos0 && draft_continues(seq_id, kr.pos.front()) &&
                         (int32_t) kr.pos.size() + 1 <= (int32_t) llama_n_batch(ctx_dft)) {
                     merged = std::move(kr);
                     kr = {};
