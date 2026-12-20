@@ -127,6 +127,7 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 
 - Builds here use `build-cuda` (MSVC, CUDA, sm_86 on the laptop, `-DGGML_NATIVE=OFF` with AVX2 / FMA / F16C / AVX-512 / AVX-512 VNNI / VBMI on: MSVC's native detection does not turn VNNI on). The home server builds for sm_75 with `GGML_CUDA_NO_MMA`.
 - The web UI is built from source with `-DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF` and Node 22.13+ on `PATH`. Upstream's lock file is written by npm 11 (Node 24); with Node 22's npm 10, set `npm_config_legacy_peer_deps=true` or `npm ci` refuses it. Without npm, CMake downloads upstream's prebuilt UI (pinned to the release of the last sync) and the fork's UI changes are missing.
+- Before an upstream sync, and before adding fork code to a file upstream owns, read `FORK-SYNC.md`: where the merge work comes from and how to keep it small.
 - For agents: read `AGENTS.md` first (ASCII only, short plain comments, no commits or pushes without Kyle's OK for each one). Work in a git worktree, not in `I:\Kyle_Shepherd\opt-llama` (Kyle's server runs from its `build-cuda`). Tools and benchmark scripts live in `I:\Kyle_Shepherd\toolbag`, not in this repo. On the shared laptop, hold `toolbag/bench/inkling2/with_gpu_lock.sh` for every build and GPU run, and A/B in one process (`ab_inproc.sh`): per-process runs swing too much under the power limit.
 
 ---
