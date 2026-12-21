@@ -821,6 +821,96 @@ size_t llama_context::pool_trim() {
     return freed;
 }
 
+// the CUDA backend's procs for graphs that did not fit in VRAM, null without a CUDA GPU
+struct llama_graph_oom_procs {
+    bool   (*take)()     = nullptr;
+    void   (*relieved)() = nullptr;
+    size_t (*bytes)()    = nullptr;
+    int64_t (*built)()   = nullptr;
+};
+
+static const llama_graph_oom_procs & llama_graph_oom_get(ggml_backend_t gpu) {
+    static llama_graph_oom_procs procs;
+    static bool looked = false;
+    if (!looked && gpu) {
+        looked = true;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu));
+        if (reg) {
+            procs.take     = (bool   (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_oom_take");
+            procs.relieved = (void   (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_oom_relieved");
+            procs.bytes    = (size_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_oom_bytes");
+            procs.built    = (int64_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_oom_built");
+        }
+    }
+    return procs;
+}
+
+// VRAM a refit leaves free for the CUDA graphs once one did not fit. Until a graph is made again, the slot given back
+// for them; then what the executables took since the failure, as room for the graphs of new shapes, and a margin
+size_t llama_context::graph_oom_hold() const {
+    if (graph_oom_given == 0) {
+        return 0;
+    }
+    const auto & procs = llama_graph_oom_get(backend_gpu());
+    if (!procs.bytes || !procs.built) {
+        return 0;
+    }
+    const size_t margin = 16ull*1024ull*1024ull;
+    if (procs.built() <= graph_oom_built_at) {
+        return (expert_hotstore ? expert_hotstore->bytes_per_slot_total() : 0) + margin;
+    }
+    return procs.bytes() + margin;
+}
+
+// The CUDA backend runs a graph's nodes directly when its executable does not fit in VRAM (a hard failure on Linux),
+// and flags it. Between steps, one slot of the store that lends this context VRAM (its own, or the target's for a
+// draft) is given back and the backend tries its graphs again: a slot is lost only on a card that really runs out.
+void llama_context::graph_oom_relief() {
+    const auto & procs = llama_graph_oom_get(backend_gpu());
+    if (!procs.take || !procs.relieved || !procs.take()) {
+        return;
+    }
+
+    llama_context * store_ctx = expert_hotstore || weight_tier ? this : nullptr;
+    if (!store_ctx && ctx_sibling && (ctx_sibling->expert_hotstore || ctx_sibling->weight_tier)) {
+        store_ctx = ctx_sibling;
+    }
+    if (!store_ctx) {
+        LLAMA_LOG_WARN("%s: a CUDA graph did not fit in VRAM and there is no hot store to free, it stays off\n", __func__);
+        return;
+    }
+
+    // the executables take a few MiB in all, so a graph that still fails after a few slots is not short of VRAM
+    if (store_ctx->graph_oom_given >= 4) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            LLAMA_LOG_WARN("%s: a CUDA graph did not fit in VRAM after %d hot slots were given back, the graphs that do not fit stay off\n",
+                    __func__, store_ctx->graph_oom_given);
+        }
+        return;
+    }
+
+    synchronize();
+    if (store_ctx != this) {
+        store_ctx->synchronize();
+    }
+    const int hot_s_before = store_ctx->expert_hotstore ? store_ctx->expert_hotstore->hot_s : -1;
+    if (!store_ctx->drop_expert_hotstore_slots(1)) {
+        LLAMA_LOG_WARN("%s: a CUDA graph did not fit in VRAM and the hot store has nothing left to give, it stays off\n", __func__);
+        return;
+    }
+    // the other context's reserved graph points into the store that was just re-slotted
+    if (store_ctx != this) {
+        store_ctx->reserve_worst_case_graph();
+    }
+    // a refit keeps the slot free until the graphs are made again, then only room for theirs (see graph_oom_hold())
+    store_ctx->graph_oom_given++;
+    store_ctx->graph_oom_built_at = procs.built ? procs.built() : 0;
+    LLAMA_LOG_WARN("%s: a CUDA graph did not fit in VRAM, gave back a hot slot (%d -> %d), CUDA graphs are tried again\n", __func__,
+            hot_s_before, store_ctx->expert_hotstore ? store_ctx->expert_hotstore->hot_s : -1);
+    procs.relieved();
+}
+
 static bool llama_backend_pool_reserve(ggml_backend_t backend, size_t size) {
     typedef bool (*pool_reserve_t)(ggml_backend_t backend, size_t size);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
@@ -1085,7 +1175,7 @@ int32_t llama_context::refit_expert_hotstore(bool reserve) {
     // measure it rather than guessing at the size. The margin is the one a growing KV cache keeps (--kv-spill-margin,
     // includes model.vram_reserve): on Linux a store filled to within a few MiB leaves no room for the CUDA graphs
     // and pool blocks of the first decode after an image encode, and the driver fails hard instead of paging
-    const size_t vram_reserve = std::max<size_t>(16ull*1024ull*1024ull, model.kv_spill_margin()) + ctx_grow_need;
+    const size_t vram_reserve = std::max<size_t>(16ull*1024ull*1024ull, model.kv_spill_margin()) + ctx_grow_need + graph_oom_hold();
 
     have = have > vram_reserve ? have - vram_reserve : 0;
 

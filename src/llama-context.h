@@ -113,6 +113,9 @@ struct llama_context {
     // unmap what the scratch pools of the GPU backends do not use, see llama_pool_trim()
     size_t pool_trim();
 
+    // a CUDA graph found no VRAM for its executable: give back one hot slot, so the graphs are made again
+    void graph_oom_relief();
+
     // size the compute buffers for n_ubatch_new; a growth takes VRAM from the expert hot store first, a shrink
     // gives it back unless refit is false. false when the buffers stay at the old size
     bool set_n_ubatch(uint32_t n_ubatch_new, bool refit = true);
@@ -604,6 +607,11 @@ private:
     // what the last context growth had to find in VRAM, so refit_expert_hotstore() can leave
     // room for the next one instead of handing slots straight back. 0 until one is measured.
     size_t ctx_grow_need = 0;
+
+    // hot slots given back for CUDA graphs that did not fit, see graph_oom_relief()
+    int graph_oom_given = 0;
+    int64_t graph_oom_built_at = 0; // the backend's count of made graphs at the last give-back
+    size_t graph_oom_hold() const;
 
     // buffer type the hot store was allocated from; needed to re-allocate it smaller
     // when a growing KV cache wants the VRAM back (see set_n_ctx())
