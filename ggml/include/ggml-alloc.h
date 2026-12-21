@@ -80,6 +80,7 @@ GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
 
 // false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
 GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
+GGML_API void ggml_gallocr_release_buffers(ggml_gallocr_t galloc); // fork: free the compute buffers, see ggml-alloc.c
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context

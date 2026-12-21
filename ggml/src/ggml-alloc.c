@@ -614,6 +614,29 @@ bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
     return galloc->alloc_gen == galloc->pool->gen;
 }
 
+// fork: free the compute buffers of the allocator, shared with its parent and children: the buffers only grow in a
+// reserve, so this is how a smaller graph gets its VRAM back. The next reserve or alloc allocates them at its size
+void ggml_gallocr_release_buffers(ggml_gallocr_t galloc) {
+    struct ggml_gallocr_buf_pool * pool = galloc->pool;
+    for (int i = 0; i < pool->n_buffers; i++) {
+        bool freed = false;
+        for (int j = 0; j < i; j++) {
+            if (pool->buffers[j] == pool->buffers[i]) {
+                freed = true;
+                break;
+            }
+        }
+        if (!freed) {
+            ggml_vbuffer_free(pool->buffers[i]);
+        }
+    }
+    for (int i = 0; i < pool->n_buffers; i++) {
+        pool->buffers[i] = NULL;
+    }
+    // the tensors allocated in the old buffers are no longer valid
+    pool->gen++;
+}
+
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
     if (galloc == NULL) {
         return;

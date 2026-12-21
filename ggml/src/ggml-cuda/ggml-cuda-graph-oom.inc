@@ -3,8 +3,8 @@
 // An executable graph takes a few MiB of VRAM (about 26 MiB over a whole Qwen4 + MTP run), and a full card on Linux
 // refuses it. The graph is then turned off and its nodes run directly. The failure is flagged for llama, which frees
 // VRAM between steps (one slot of the expert hot store) and calls ggml_backend_cuda_graph_oom_relieved(): the graphs
-// turned off before that are tried again. From the first such failure on, the VRAM that new executables take is
-// counted (ggml_backend_cuda_graph_oom_bytes(), _built()), so llama can keep room for them and no more.
+// turned off before that are tried again. From the first such failure on, the executables made are counted
+// (ggml_backend_cuda_graph_oom_built()), so llama knows when the graphs that failed have been made again.
 //
 // Test switches, for Windows where VRAM pages instead of failing: GGML_CUDA_GRAPH_FAKE_OOM=N fails every
 // instantiation after the first N, GGML_CUDA_GRAPH_FAKE_OOM_ONE=N fails only the next one after the first N.
@@ -12,8 +12,7 @@
 #ifdef USE_CUDA_GRAPH
 static std::atomic<bool>     g_cuda_graph_oom_pending{false}; // a graph was turned off since llama last asked
 static std::atomic<uint32_t> g_cuda_graph_oom_gen{0};         // bumped when llama has freed VRAM
-static std::atomic<bool>     g_cuda_graph_oom_seen{false};    // count the VRAM of new executables from now on
-static std::atomic<size_t>   g_cuda_graph_oom_bytes{0};       // VRAM the executables took since the first failure
+static std::atomic<bool>     g_cuda_graph_oom_seen{false};    // count the executables made from now on
 static std::atomic<int64_t>  g_cuda_graph_oom_built{0};       // executables made since the first failure
 
 // true once per out-of-memory event: the caller frees VRAM and then calls ggml_backend_cuda_graph_oom_relieved()
@@ -23,10 +22,6 @@ static bool ggml_backend_cuda_graph_oom_take() {
 
 static void ggml_backend_cuda_graph_oom_relieved() {
     g_cuda_graph_oom_gen++;
-}
-
-static size_t ggml_backend_cuda_graph_oom_bytes() {
-    return g_cuda_graph_oom_bytes.load();
 }
 
 static int64_t ggml_backend_cuda_graph_oom_built() {
@@ -61,20 +56,9 @@ static bool ggml_cuda_graph_fake_oom() {
 
 // false if the device has no memory for the executable, the caller runs the nodes directly then
 static bool ggml_cuda_graph_instantiate(cudaGraphExec_t * exec, cudaGraph_t cuda_graph) {
-    // the free VRAM moves in 2 MiB steps, so small executables add up to whole steps now and then
-    const bool count = g_cuda_graph_oom_seen.load();
-    size_t free_before = 0, free_after = 0, total = 0;
-    if (count && cudaMemGetInfo(&free_before, &total) != cudaSuccess) {
-        (void) cudaGetLastError();
-    }
     const cudaError_t err = ggml_cuda_graph_fake_oom() ? cudaErrorMemoryAllocation : cudaGraphInstantiate(exec, cuda_graph, nullptr, nullptr, 0);
-    if (count && err == cudaSuccess) {
+    if (err == cudaSuccess && g_cuda_graph_oom_seen.load()) {
         g_cuda_graph_oom_built++;
-        if (cudaMemGetInfo(&free_after, &total) != cudaSuccess) {
-            (void) cudaGetLastError();
-        } else if (free_before > free_after) {
-            g_cuda_graph_oom_bytes += free_before - free_after;
-        }
     }
     if (err == cudaErrorMemoryAllocation) {
         (void) cudaGetLastError();

@@ -4729,9 +4729,6 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_graph_oom_relieved") == 0) { // fork
         return (void *)ggml_backend_cuda_graph_oom_relieved;
     }
-    if (strcmp(name, "ggml_backend_cuda_graph_oom_bytes") == 0) { // fork
-        return (void *)ggml_backend_cuda_graph_oom_bytes;
-    }
     if (strcmp(name, "ggml_backend_cuda_graph_oom_built") == 0) { // fork
         return (void *)ggml_backend_cuda_graph_oom_built;
     }

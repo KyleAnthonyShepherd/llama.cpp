@@ -3275,6 +3275,14 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     sched->callback_eval_user_data = user_data;
 }
 
+// fork
+void ggml_backend_sched_release_buffers(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_synchronize(sched);
+    ggml_gallocr_release_buffers(sched->galloc);
+    sched->is_alloc = false;
+}
+
 void ggml_backend_sched_set_prefetch(ggml_backend_sched_t sched, ggml_backend_t copy_backend, int n_slots) {
     GGML_ASSERT(sched);
 

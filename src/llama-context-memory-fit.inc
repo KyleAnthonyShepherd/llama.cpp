@@ -825,7 +825,6 @@ size_t llama_context::pool_trim() {
 struct llama_graph_oom_procs {
     bool   (*take)()     = nullptr;
     void   (*relieved)() = nullptr;
-    size_t (*bytes)()    = nullptr;
     int64_t (*built)()   = nullptr;
 };
 
@@ -838,7 +837,6 @@ static const llama_graph_oom_procs & llama_graph_oom_get(ggml_backend_t gpu) {
         if (reg) {
             procs.take     = (bool   (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_oom_take");
             procs.relieved = (void   (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_oom_relieved");
-            procs.bytes    = (size_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_oom_bytes");
             procs.built    = (int64_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_graph_oom_built");
         }
     }
@@ -846,20 +844,18 @@ static const llama_graph_oom_procs & llama_graph_oom_get(ggml_backend_t gpu) {
 }
 
 // VRAM a refit leaves free for the CUDA graphs once one did not fit. Until a graph is made again, the slot given back
-// for them; then what the executables took since the failure, as room for the graphs of new shapes, and a margin
+// for them. Then only room for graphs of new shapes: the ones made already hold their VRAM, and all of a Qwen4 + MTP
+// run took about 26 MiB. Not measured from the free VRAM: other threads allocate at the same time.
 size_t llama_context::graph_oom_hold() const {
     if (graph_oom_given == 0) {
         return 0;
     }
     const auto & procs = llama_graph_oom_get(backend_gpu());
-    if (!procs.bytes || !procs.built) {
-        return 0;
+    const size_t room = 32ull*1024ull*1024ull;
+    if (procs.built && procs.built() <= graph_oom_built_at) {
+        return (expert_hotstore ? expert_hotstore->bytes_per_slot_total() : 0) + room;
     }
-    const size_t margin = 16ull*1024ull*1024ull;
-    if (procs.built() <= graph_oom_built_at) {
-        return (expert_hotstore ? expert_hotstore->bytes_per_slot_total() : 0) + margin;
-    }
-    return procs.bytes() + margin;
+    return room;
 }
 
 // The CUDA backend runs a graph's nodes directly when its executable does not fit in VRAM (a hard failure on Linux),
@@ -903,7 +899,7 @@ void llama_context::graph_oom_relief() {
     if (store_ctx != this) {
         store_ctx->reserve_worst_case_graph();
     }
-    // a refit keeps the slot free until the graphs are made again, then only room for theirs (see graph_oom_hold())
+    // a refit keeps the slot free until the graphs are made again, then only room for new ones (see graph_oom_hold())
     store_ctx->graph_oom_given++;
     store_ctx->graph_oom_built_at = procs.built ? procs.built() : 0;
     LLAMA_LOG_WARN("%s: a CUDA graph did not fit in VRAM, gave back a hot slot (%d -> %d), CUDA graphs are tried again\n", __func__,
@@ -1034,6 +1030,13 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
     }
 
     cparams.n_ubatch = n_ubatch_new;
+
+    // a reused scheduler only grows its compute buffers (shared with the draft), so a shrink frees them and the reserve
+    // below allocates them at the new size; the contexts that share them must be done with them first
+    if (!grow) {
+        sched_sync_family();
+        ggml_backend_sched_release_buffers(sched.get());
+    }
 
     ggml_backend_set_vram_strict(grow);
 

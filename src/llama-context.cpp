@@ -1261,6 +1261,8 @@ void llama_context::sched_reserve() {
 
     if (prefetch_active()) {
         ggml_backend_sched_set_prefetch(sched.get(), backend_pf.get(), cparams.n_expert_prefetch);
+    } else if (backend_pf) {
+        ggml_backend_sched_set_prefetch(sched.get(), nullptr, 0); // fork: the reused scheduler would keep the slots
     }
 
     llama_memory_context_ptr mctx;

@@ -1606,7 +1606,7 @@ private:
                 // under --mmproj-weights-host the weights sit on a different device than the
                 // encode, so the total above is not what any one device has to find
                 for (auto & [dev, size] : mmproj_mem) {
-                    SRV_TRC("[mtmd]   %s: %.2f MiB\n", ggml_backend_dev_name(dev), size / (1024.0 * 1024.0));
+                    SRV_TRC("[mtmd]   %s: %.2f MiB\n", dev ? ggml_backend_dev_name(dev) : "(none)", size / (1024.0 * 1024.0)); // fork: an entry can have no device
                 }
                 GGML_ASSERT(!params_base.fit_params_target.empty());
                 for (auto & [dev, size] : mmproj_mem) {

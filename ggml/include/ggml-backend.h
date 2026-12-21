@@ -413,6 +413,8 @@ extern "C" {
     // one split ahead of their use, so the upload runs while the previous split computes.
     // Call before reserve: the n_slots staging buffers are allocated with the compute buffers. n_slots = 0 disables it.
     GGML_API void                 ggml_backend_sched_set_prefetch(ggml_backend_sched_t sched, ggml_backend_t copy_backend, int n_slots);
+    // fork: free the compute buffers (shared with a parent or children), the next reserve allocates them at the size it needs
+    GGML_API void                 ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
