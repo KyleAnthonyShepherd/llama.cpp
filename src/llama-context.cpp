@@ -3032,6 +3032,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             set_n_ubatch(cparams.n_ubatch_gen);
         }
     }
+    ensure_scratch(n_tokens_all); // fork
 
     const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
     if (balloc->get_n_spans() > n_spans_max) {

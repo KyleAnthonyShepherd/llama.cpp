@@ -110,6 +110,13 @@ struct llama_context {
     ggml_backend_t backend_gpu() const;
     size_t scratch_large = 0;
 
+    // map the scratch a step at the current sizes can take before it starts and keep some VRAM free, giving back hot
+    // slots if it does not fit
+    void ensure_scratch(uint32_t n_tokens);
+    size_t   scratch_need     = 0; // measured at the two sizes below
+    uint32_t scratch_n_ubatch = 0;
+    uint32_t scratch_n_ctx    = 0;
+
     // unmap what the scratch pools of the GPU backends do not use, see llama_pool_trim()
     size_t pool_trim();
 

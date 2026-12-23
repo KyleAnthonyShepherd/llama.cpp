@@ -765,7 +765,13 @@ static size_t llama_op_scratch(const ggml_tensor * node) {
                 // a quantized cache is converted to F16 first
                 const ggml_tensor * k = node->src[1];
                 const ggml_tensor * v = node->src[2];
-                return (size_t) ((k->type == GGML_TYPE_F16 ? 0 : ggml_nelements(k)) + (v->type == GGML_TYPE_F16 ? 0 : ggml_nelements(v)))*sizeof(ggml_fp16_t);
+                const size_t conv = (size_t) ((k->type == GGML_TYPE_F16 ? 0 : ggml_nelements(k)) + (v->type == GGML_TYPE_F16 ? 0 : ggml_nelements(v)))*sizeof(ggml_fp16_t);
+                // GPUs without the MMA kernels keep a copy of the output per KV split, about 30 MiB at most for a prompt batch
+                const size_t split = std::min<size_t>(32ull*1024ull*1024ull, 64*ggml_nbytes(node));
+                // the row lists of a sparse mask: one per 4 queries, the union of their visible cells
+                const int64_t n_vis  = ((const int32_t *) node->op_params)[4];
+                const size_t  sparse = n_vis > 0 ? (size_t) (std::min(k->ne[1], 4*n_vis)*(node->src[0]->ne[1]/4 + 1))*sizeof(int32_t) : 0;
+                return conv + split + sparse;
             }
         default:
             return 0;
@@ -970,6 +976,60 @@ size_t llama_context::compute_bytes_at(uint32_t n_ubatch_new, size_t * scratch) 
     return res;
 }
 
+// The pool that lends the ops their scratch grows inside a step, where an out of memory has no way back (an abort on
+// Linux). set_n_ubatch() reserves it when the ubatch grows, but not for prompts that fit the small ubatch, after the KV
+// cache grew, or after pool_trim() emptied it for an image encode. So it is mapped here, between steps
+void llama_context::ensure_scratch(uint32_t n_tokens) {
+    llama_context * store_ctx = expert_hotstore ? this : nullptr;
+    if (!store_ctx && ctx_sibling && ctx_sibling->expert_hotstore) {
+        store_ctx = ctx_sibling;
+    }
+    ggml_backend_t gpu = store_ctx ? backend_gpu() : nullptr;
+    if (!gpu) {
+        return;
+    }
+
+    if (scratch_n_ubatch != cparams.n_ubatch || scratch_n_ctx != cparams.n_ctx) {
+        synchronize();
+        size_t scratch = 0;
+        compute_bytes_at(cparams.n_ubatch, &scratch);
+        scratch_need     = scratch > 0 ? scratch + 8*1024*1024 : 0;
+        scratch_n_ubatch = cparams.n_ubatch;
+        scratch_n_ctx    = cparams.n_ctx;
+    }
+
+    // for what a step takes besides: CUDA graphs, library handles. A generation step takes nothing new, so only the
+    // prompt batches pay for the query
+    const size_t   free_min  = 64ull*1024ull*1024ull;
+    const uint32_t n_gen_max = 32;
+
+    const size_t mapped = llama_backend_pool_mapped(gpu);
+    if (mapped >= scratch_need && (n_tokens <= n_gen_max || vram_free() >= free_min)) {
+        return;
+    }
+
+    synchronize();
+    const int hot_s_before = store_ctx->expert_hotstore->hot_s;
+
+    ggml_backend_set_vram_strict(true);
+    bool ok = llama_backend_pool_reserve(gpu, scratch_need);
+    for (int i = 0; !ok && i < 4 && store_ctx->drop_expert_hotstore_slots(1); ++i) {
+        ok = llama_backend_pool_reserve(gpu, scratch_need);
+    }
+    ggml_backend_set_vram_strict(false);
+    for (int i = 0; i < 4 && vram_free() < free_min && store_ctx->drop_expert_hotstore_slots(1); ++i) {
+    }
+
+    if (store_ctx != this && store_ctx->expert_hotstore->hot_s != hot_s_before) {
+        store_ctx->reserve_worst_case_graph();
+    }
+    if (!ok) {
+        LLAMA_LOG_WARN("%s: no room for %.1f MiB of scratch at n_ubatch = %u\n", __func__, scratch_need/1024.0/1024.0, cparams.n_ubatch);
+    }
+    LLAMA_LOG_INFO("%s: scratch pool %.1f -> %.1f MiB, hot expert slots %d -> %d\n", __func__,
+            mapped/1024.0/1024.0, llama_backend_pool_mapped(gpu)/1024.0/1024.0, hot_s_before, store_ctx->expert_hotstore->hot_s);
+}
+
 bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
     const uint32_t n_ubatch_old = cparams.n_ubatch;
     const bool     grow         = n_ubatch_new > n_ubatch_old;
@@ -1077,6 +1137,20 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
         sched_reserve();
 
         return false;
+    }
+
+    // the contexts that share the buffers get their part back before the hot store takes what is free: a draft that shrinks
+    // alone leaves only its own size, and the target would take the rest out of the margin on its next step
+    if (!grow) {
+        llama_context * root = sched_child ? ctx_parent : this;
+        if (root != this) {
+            root->reserve_worst_case_graph();
+        }
+        for (llama_context * child : root->ctx_children) {
+            if (child != this) {
+                child->reserve_worst_case_graph();
+            }
+        }
     }
 
     // the compute buffers gave VRAM back, take it into the hot store - unless the store owner still holds its large
