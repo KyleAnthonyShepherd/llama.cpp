@@ -13,6 +13,9 @@ export const HEADERS = {
 	/** Header asking the server to encode a tool's output differently, e.g. read_file returning base64. */
 	X_RESP_TYPE_HEADER: 'x-resp-type',
 
+	/** fork: id of one streamed request, so a client that comes back knows its own reply from an older one */
+	X_STREAM_REQUEST_ID_HEADER: 'X-Stream-Request-Id',
+
 	/** Header carrying the working directory a tool call runs in; the model cannot override it */
 	X_TOOL_CWD_HEADER: 'x-tool-cwd'
 };

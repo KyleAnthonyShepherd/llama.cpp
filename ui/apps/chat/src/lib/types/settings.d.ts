@@ -165,6 +165,10 @@ export interface SettingsChatServiceOptions {
 	) => void;
 	onError?: (error: Error) => void;
 	onConnectionState?: (state: StreamConnectionState) => void;
+	/** fork: read the reply of this earlier request from its start instead of sending a new one */
+	rejoinRequestId?: string;
+	/** fork: the request got its id, before it is sent */
+	onRequestId?: (requestId: string) => void;
 	// awaited before the next delta is handled, so a `note` can split the message first
 	onLoopGuard?: (event: ApiLoopGuardEvent) => void | Promise<void>;
 }

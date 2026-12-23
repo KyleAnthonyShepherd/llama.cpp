@@ -15,6 +15,8 @@ import {
 	CWD_CLEARED_TEXT,
 	MS_PER_SECOND,
 	REASONING_EFFORT_TOKENS,
+	REPLY_RUN_MAX_AGE_MS,
+	REPLY_RUN_RESEND_MAX_AGE_MS,
 	SETTINGS_KEYS,
 	SYSTEM_MESSAGE_PLACEHOLDER,
 	TITLE_GENERATION
@@ -44,7 +46,7 @@ import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
-import type { AgenticToolPolicy } from '#lib/types/agentic.js';
+import type { AgenticResume, AgenticToolPolicy } from '#lib/types/agentic.js';
 import type {
 	ApiChatMessageData,
 	ChatMessageCompactionTimings,
@@ -80,8 +82,22 @@ import {
 	toolActivityOf,
 	uuid
 } from '#lib/utils/index.ts';
+import {
+	canTakeUpRuns,
+	clearReplyRun,
+	getReplyRun,
+	saveReplyRun,
+	updateReplyRun,
+	withReplyLock
+} from '#lib/utils/reply-run.ts';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { toast } from 'svelte-sonner';
+
+/** fork: how a run starts that goes on from a page that is gone, see rejoinReply */
+interface TakenReply {
+	rejoinRequestId?: string;
+	resume?: AgenticResume;
+}
 
 class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	chatReasoningStates = new SvelteMap<string, boolean>();
@@ -693,6 +709,123 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return this.flows.regenerateMessageWithBranching(messageId, modelOverride);
 	}
 
+	/**
+	 * fork: take up the reply a page that is gone was streaming (a locked phone dropped it, or it was
+	 * reloaded): its request is read again from the start, or its tool calls go on, and the run
+	 * continues from there. False when there is nothing to take up, or another tab still drives it.
+	 */
+	async rejoinReply(convId: string): Promise<boolean> {
+		const run = getReplyRun(convId);
+
+		if (!run || !canTakeUpRuns()) return false;
+
+		const age = Date.now() - run.updatedAt;
+		const state = ChatService.getStreamState(convId);
+
+		if (age > REPLY_RUN_MAX_AGE_MS) {
+			clearReplyRun(convId);
+
+			return false;
+		}
+
+		return withReplyLock(convId, async (isFree) => {
+			if (!isFree) return false;
+
+			const messages = await DatabaseService.getConversationMessages(convId);
+			const target = messages.find((m) => m.id === run.messageId);
+
+			if (!target) {
+				clearReplyRun(convId);
+
+				return false;
+			}
+
+			// a reply read to its end but not stored yet is as lost as one cut in the middle
+			const isStored = !!(target.content || target.toolCalls);
+			const requestId = state?.requestId ?? (isStored ? undefined : run.requestId);
+
+			if (requestId) {
+				const isOnServer = await ChatService.hasReply(convId, requestId, run.model);
+
+				// not reachable: keep the run, the next visit tries again
+				if (isOnServer === null) return false;
+
+				// a request that never got through is sent again, but not one the user saw fail
+				const canResend =
+					!run.failed &&
+					state?.bytesReceived === 0 &&
+					!state.prefix &&
+					age < REPLY_RUN_RESEND_MAX_AGE_MS;
+
+				if (!isOnServer && !canResend) {
+					clearReplyRun(convId);
+
+					return false;
+				}
+			} else if (!run.agentic || run.failed) {
+				clearReplyRun(convId);
+
+				return false;
+			}
+
+			if (conversationsStore.activeConversation?.id !== convId) return false;
+
+			let resume: AgenticResume | undefined;
+
+			if (requestId) {
+				// parts a loop guard split off the reply: the replay makes them again
+				for (const child of target.children) {
+					await DatabaseService.deleteMessageCascading(convId, child);
+				}
+
+				await conversationsStore.updateCurrentNode(target.id);
+				await conversationsStore.refreshActiveMessages();
+				conversationsStore.updateMessageAtIndex(conversationsStore.findMessageIndex(target.id), {
+					content: '',
+					reasoningContent: undefined,
+					toolCalls: ''
+				});
+			} else {
+				const results = new SvelteMap<string, DatabaseMessage>();
+				const at = conversationsStore.findMessageIndex(target.id);
+
+				for (const message of conversationsStore.activeMessages.slice(at + 1)) {
+					if (message.toolCallId) results.set(message.toolCallId, message);
+				}
+
+				resume = {
+					interrupted: new Set(run.startedTools.filter((id) => !run.doneTools.includes(id))),
+					results,
+					turn: target
+				};
+
+				// the step after the tools had not sent its request yet: its empty message goes
+				const last = conversationsStore.activeMessages.at(-1);
+
+				if (last && last.id !== target.id && last.role === MessageRole.ASSISTANT) {
+					await DatabaseService.deleteMessageCascading(convId, last.id);
+					await conversationsStore.updateCurrentNode(last.parent ?? target.id);
+					await conversationsStore.refreshActiveMessages();
+				}
+			}
+
+			this.setChatLoading(convId, true);
+			this.clearChatStreaming(convId);
+
+			await this.driveReply(
+				conversationsStore.activeMessages.slice(0, conversationsStore.findMessageIndex(target.id)),
+				target,
+				undefined,
+				undefined,
+				run.model,
+				undefined,
+				{ rejoinRequestId: requestId, resume }
+			);
+
+			return true;
+		});
+	}
+
 	/** Removes the system message from the new chat, or from the active conversation. */
 	async removeSystemPrompt(): Promise<void> {
 		if (!conversationsStore.activeConversation) {
@@ -1214,8 +1347,24 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		onComplete?: (content: string) => Promise<void>,
 		onError?: (error: Error) => void,
 		modelOverride?: string | null,
-		firstUserMessageContent?: string
+		firstUserMessageContent?: string,
+		taken?: TakenReply
 	): Promise<void> {
+		// fork: the lock tells other tabs that this page drives the conversation, and goes with the page
+		if (!taken) {
+			return withReplyLock(assistantMessage.convId, () =>
+				this.driveReply(
+					allMessages,
+					assistantMessage,
+					onComplete,
+					onError,
+					modelOverride,
+					firstUserMessageContent,
+					{}
+				)
+			);
+		}
+
 		// the ::model suffix in the stream identity is only for router mode, where it routes to the
 		// owning child. in single-model mode the identity stays the bare conv id so that attach, stop
 		// and reattach all agree, regardless of fresh send vs regenerate passing a resolved model
@@ -1373,6 +1522,19 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				extras?: DatabaseMessageExtra[],
 				toolCwd?: string
 			) => {
+				const stored = taken?.resume?.results.get(toolCallId);
+
+				// fork: the result is there from before the page went away
+				if (stored) {
+					lastCreatedInFlow = stored.id;
+
+					if (stored.content !== content) {
+						await streamCallbacks.updateToolResultMessage?.(stored.id, content);
+					}
+
+					return stored;
+				}
+
 				const msg = await DatabaseService.createMessageBranch(
 					{
 						children: [],
@@ -1609,8 +1771,22 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			? hatsStore.applyToMessages(hat, await ChatService.normalizeMessagesForApi(allMessages))
 			: allMessages;
 
+		// fork: what a page that loses this one needs to take the run up again
+		let isAgentic = false;
+
+		const onRequestId = (requestId: string) =>
+			saveReplyRun(convId, {
+				agentic: isAgentic,
+				doneTools: [],
+				messageId: currentMessageId,
+				model: effectiveModel,
+				requestId,
+				startedTools: []
+			});
+
 		// a plain chat sends the classic request below; a hat's tools need the agentic loop
 		if (agentMode.enabled || (hat?.tools?.length ?? 0) > 0) {
+			isAgentic = true;
 			const agenticResult = await agenticStore.runAgenticFlow({
 				callbacks: streamCallbacks,
 				conversationId: convId,
@@ -1618,12 +1794,17 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				messages: requestMessages,
 				options: {
 					...this.getApiOptions(),
-					...(effectiveModel ? { model: effectiveModel } : {})
+					...(effectiveModel ? { model: effectiveModel } : {}),
+					onRequestId,
+					rejoinRequestId: taken.rejoinRequestId
 				},
+				resume: taken.resume,
 				signal: abortController.signal,
 				toolPolicy,
 				tools: hat?.tools
 			});
+
+			isAgentic = false;
 
 			if (agenticResult.handled) {
 				// Generate LLM based title for new conversations after agentic flow completes
@@ -1741,7 +1922,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				},
 				onModel: streamCallbacks.onModel,
 				onReasoningChunk: streamCallbacks.onReasoningChunk,
+				onRequestId,
 				onTimings: streamCallbacks.onTimings,
+				rejoinRequestId: taken.rejoinRequestId,
 				stream: true
 			},
 			convId,
@@ -2011,6 +2194,47 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			signal,
 			request.tools
 		);
+	}
+
+	/** fork: runs a reply to its end, and forgets the way back to it unless it was lost */
+	private async driveReply(
+		allMessages: DatabaseMessage[],
+		assistantMessage: DatabaseMessage,
+		onComplete: ((content: string) => Promise<void>) | undefined,
+		onError: ((error: Error) => void) | undefined,
+		modelOverride: string | null | undefined,
+		firstUserMessageContent: string | undefined,
+		taken: TakenReply
+	): Promise<void> {
+		const { convId } = assistantMessage;
+
+		let isFailed = false;
+
+		try {
+			await this.streamChatCompletion(
+				allMessages,
+				assistantMessage,
+				onComplete,
+				(error) => {
+					isFailed = true;
+					onError?.(error);
+				},
+				modelOverride,
+				firstUserMessageContent,
+				taken
+			);
+		} catch (error) {
+			isFailed = true;
+
+			throw error;
+		} finally {
+			// a reply that was lost but not stopped can still be on the server: keep the way back to it
+			if (isFailed && ChatService.getStreamState(convId)?.requestId) {
+				updateReplyRun(convId, () => ({ failed: true }));
+			} else {
+				clearReplyRun(convId);
+			}
+		}
 	}
 
 	/**

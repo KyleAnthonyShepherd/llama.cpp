@@ -3,13 +3,15 @@
 #include "server-http.h"
 #include "server-queue.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <utility>
 #include <shared_mutex>
 
 namespace {
-constexpr int64_t STREAM_SESSION_TTL_SECONDS         = 300;
+constexpr int64_t STREAM_SESSION_TTL_SECONDS         = 12 * 60 * 60; // fork: was 300, a locked phone comes back much later
+constexpr size_t  STREAM_SESSIONS_DONE_MAX_BYTES     = 64 * 1024 * 1024; // fork: of all finished sessions, the oldest go first
 constexpr size_t  STREAM_SESSION_MAX_BYTES           = 4 * 1024 * 1024;
 constexpr int64_t STREAM_SESSION_GC_INTERVAL_SECONDS = 60;
 constexpr int64_t STREAM_READ_WAKE_INTERVAL_MS       = 200;
@@ -32,7 +34,7 @@ public:
     stream_session_manager & operator=(const stream_session_manager &) = delete;
 
     // install a new session, evicting and cancelling any previous one. conversation_id must be non empty
-    stream_session_ptr create_or_replace(const std::string & conversation_id);
+    stream_session_ptr create_or_replace(const std::string & conversation_id, const std::string & request_id);
 
     stream_session_ptr get(const std::string & conversation_id);
 
@@ -201,11 +203,12 @@ stream_session_manager::~stream_session_manager() {
     stop_gc();
 }
 
-stream_session_ptr stream_session_manager::create_or_replace(const std::string & conversation_id) {
+stream_session_ptr stream_session_manager::create_or_replace(const std::string & conversation_id, const std::string & request_id) {
     // evict any previous session on the same conv, this guarantees the invariant
     // "one conv = at most one live session" and propagates cancel to its producer
     stream_session_ptr previous;
     auto fresh = std::make_shared<stream_session>(conversation_id, STREAM_SESSION_MAX_BYTES);
+    fresh->request_id = request_id;
     {
         std::unique_lock<std::shared_mutex> lock(map_mu);
         auto it = sessions.find(conversation_id);
@@ -346,6 +349,25 @@ void stream_session_manager::gc_loop() {
                     it = sessions.erase(it);
                 } else {
                     ++it;
+                }
+            }
+
+            // fork: with the longer TTL, bound what the finished sessions hold
+            std::vector<stream_session_ptr> finished;
+            for (const auto & [id, s] : sessions) {
+                if (s->is_done()) {
+                    finished.push_back(s);
+                }
+            }
+            std::sort(finished.begin(), finished.end(), [](const stream_session_ptr & a, const stream_session_ptr & b) {
+                return a->completed_at() > b->completed_at();
+            });
+            size_t held = 0;
+            for (const auto & s : finished) {
+                held += s->total_size() - s->dropped_prefix();
+                if (held > STREAM_SESSIONS_DONE_MAX_BYTES) {
+                    sessions.erase(s->conversation_id);
+                    to_drop.push_back(s);
                 }
             }
         }
@@ -515,6 +537,7 @@ server_http_context::handler_t server_stream_make_lookup_handler() {
         for (auto & s : sessions) {
             arr.push_back({
                 {"conversation_id", s->conversation_id},
+                {"request_id",      s->request_id},
                 {"is_done",         s->is_done()},
                 {"total_bytes",     s->total_size()},
                 {"started_at",      s->started_ts},
@@ -546,10 +569,9 @@ server_http_context::handler_t server_stream_make_delete_handler() {
     };
 }
 
-std::string server_stream_conv_id_from_headers(const std::map<std::string, std::string> & headers) {
-    // case-insensitive scan for x-conversation-id
-    static constexpr char   target[]   = "x-conversation-id";
-    static constexpr size_t target_len = sizeof(target) - 1;
+// case-insensitive scan, target is lowercase
+static std::string stream_header_value(const std::map<std::string, std::string> & headers, const std::string & target) {
+    const size_t target_len = target.size();
     for (const auto & [hk, hv] : headers) {
         if (hk.size() != target_len) continue;
         bool match = true;
@@ -565,13 +587,17 @@ std::string server_stream_conv_id_from_headers(const std::map<std::string, std::
     return std::string();
 }
 
+std::string server_stream_conv_id_from_headers(const std::map<std::string, std::string> & headers) {
+    return stream_header_value(headers, "x-conversation-id");
+}
+
 static stream_pipe_producer * server_stream_create_spipe(const std::map<std::string, std::string> & headers) {
     std::string conversation_id = server_stream_conv_id_from_headers(headers);
     SRV_TRC("conv_id=%s (empty=%d)\n", conversation_id.c_str(), conversation_id.empty() ? 1 : 0);
     if (conversation_id.empty()) {
         return nullptr;
     }
-    auto session = g_stream_sessions.create_or_replace(conversation_id);
+    auto session = g_stream_sessions.create_or_replace(conversation_id, stream_header_value(headers, "x-stream-request-id"));
     return stream_pipe_producer::create(session);
 }
 

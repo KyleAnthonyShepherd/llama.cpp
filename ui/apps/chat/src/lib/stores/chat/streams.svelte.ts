@@ -47,6 +47,7 @@ export interface ChatStreamHost {
 		model?: string | null
 	): void;
 	clearChatStreaming(convId: string, messageId?: string): void;
+	rejoinReply(convId: string): Promise<boolean>;
 }
 
 export class ChatStreamManager {
@@ -87,6 +88,9 @@ export class ChatStreamManager {
 		this.discoveringConvs.add(convId);
 
 		try {
+			// fork: a run this browser started goes on here, tools and all; the replay below only shows one
+			if (await this.host.rejoinReply(convId)) return;
+
 			// the model is frozen at POST time, rebuild the exact conv::model identity from the
 			// persisted state so the lookup key matches what the server stored. null means a single
 			// model conv with no ::suffix, only guess from the dropdown with no persisted state

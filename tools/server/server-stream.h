@@ -22,6 +22,7 @@ enum class stream_read_status {
 
 struct stream_session {
     std::string conversation_id;
+    std::string request_id; // fork: the X-Stream-Request-Id of the request, tells a client its own reply from an older one
     int64_t     started_ts; // unix seconds at construction
 
     stream_session(std::string conversation_id_, size_t max_bytes_);

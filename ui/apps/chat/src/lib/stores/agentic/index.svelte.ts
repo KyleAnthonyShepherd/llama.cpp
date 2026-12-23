@@ -56,6 +56,7 @@ import type {
 	PendingPermissionRequest,
 	SteeringMessage
 } from '#lib/types/agentic.js';
+import type { AgenticResume } from '#lib/types/agentic.js';
 import type { ApiChatMessageData, ApiLoopGuardEvent } from '#lib/types/api.js';
 import type { ChatMessagePromptProgress, ChatMessageTimings } from '#lib/types/chat.js';
 import type { DatabaseMessageExtra } from '#lib/types/database.js';
@@ -71,6 +72,8 @@ import type {
 import { createAsyncQueue } from '#lib/utils/async-queue.ts';
 import { isAbortError, throwIfAborted, timingsTokens } from '#lib/utils/index.ts';
 import { toolResultMediaParts } from '#lib/utils/media-content-parts.ts';
+import { updateReplyRun } from '#lib/utils/reply-run.ts';
+import { wasAway } from '#lib/utils/resumable-request.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
 /** A server error about the context's size, as the harness's overflow error a run recovers from. */
@@ -134,6 +137,7 @@ function splitAtLoopGuardNotes(message: Message, splits: LoopGuardSplit[]): Mess
 	const content = typeof message.content === 'string' ? message.content : '';
 	const reasoning = message.reasoning_content ?? '';
 	const out: Message[] = [];
+
 	let contentAt = 0;
 	let reasoningAt = 0;
 
@@ -208,6 +212,14 @@ function withTotalTime<T extends ChatMessageTimings | undefined>(timings: T, sta
 	if (!timings?.agentic) return timings;
 
 	return { ...timings, agentic: { ...timings.agentic, totalMs: Date.now() - startedAt } };
+}
+
+/** fork: the result of a call whose answer never reached the page */
+function withLostResult(partial = ''): string {
+	const lost =
+		'Error: the connection was lost while this tool ran, so its result is unknown. It may have completed.';
+
+	return partial ? `${partial}\n${lost}` : lost;
 }
 
 class AgenticStore {
@@ -372,6 +384,7 @@ class AgenticStore {
 			flowRootMessageId,
 			messages,
 			options = {},
+			resume,
 			signal,
 			toolPolicy,
 			tools: toolsOverride
@@ -418,6 +431,7 @@ class AgenticStore {
 				conversationId,
 				messages: normalizedMessages,
 				options,
+				resume,
 				signal,
 				tools
 			});
@@ -502,9 +516,11 @@ class AgenticStore {
 		tools: ReturnType<typeof toolsStore.getEnabledToolsForLLM>;
 		agenticConfig: AgenticConfig;
 		callbacks: AgenticFlowCallbacks;
+		resume?: AgenticResume;
 		signal?: AbortSignal;
 	}): Promise<void> {
-		const { agenticConfig, callbacks, conversationId, messages, options, signal, tools } = params;
+		const { agenticConfig, callbacks, conversationId, messages, options, resume, signal, tools } =
+			params;
 		const {
 			createAssistantMessage,
 			createLoopGuardNote,
@@ -525,11 +541,11 @@ class AgenticStore {
 		// the task's wall time, waits included, is stamped on every timings the run reports
 		const startedAt = this.sessions.get(conversationId)?.startedAt ?? Date.now();
 		const effectiveModel = options.model || modelsStore.models[0]?.model || '';
-		const harness = createHarness(this.inferenceClient(options, conversationId));
+		const harness = createHarness(this.inferenceClient(options, conversationId, resume));
 		const harnessTools: Tool[] = tools.map((definition) => ({
 			definition,
 			execute: (toolCall, context) =>
-				this.executeTool({ callbacks, context, conversationId, effectiveModel, toolCall })
+				this.executeTool({ callbacks, context, conversationId, effectiveModel, resume, toolCall })
 		}));
 		// result messages of streaming tools, created while the tool runs, by tool call id
 		const streamedResults = new SvelteMap<string, { content: string; messageId: string }>();
@@ -759,6 +775,10 @@ class AgenticStore {
 						await createToolResultMessage(event.toolCall.id, content, extras);
 					}
 
+					updateReplyRun(conversationId, (run) => ({
+						doneTools: [...run.doneTools, event.toolCall.id]
+					}));
+
 					break;
 				}
 
@@ -793,10 +813,25 @@ class AgenticStore {
 		context: ToolContext;
 		conversationId: string;
 		effectiveModel: string;
+		resume?: AgenticResume;
 		toolCall: ToolCall;
 	}): Promise<ToolResult> {
-		const { callbacks, context, conversationId, effectiveModel, toolCall } = params;
+		const { callbacks, context, conversationId, effectiveModel, resume, toolCall } = params;
 		const toolName = toolCall.function.name;
+		const stored = resume?.results.get(toolCall.id);
+
+		// fork: the call was sent before the page went away: use its result, or say that it is lost
+		if (stored && !resume?.interrupted.has(toolCall.id)) {
+			return this.toToolResult(stored.content, stored.extra ?? [], effectiveModel);
+		}
+
+		if (resume?.interrupted.has(toolCall.id)) {
+			return {
+				...(await this.toToolResult(withLostResult(stored?.content), [], effectiveModel)),
+				isError: true
+			};
+		}
+
 		const serverLabel = toolsStore.getToolServerLabel(toolName);
 		// Ask for permission before executing the tool
 		const permission = await this.gates.requestPermission(
@@ -820,6 +855,7 @@ class AgenticStore {
 		// Streaming tools (currently only exec_shell_command): mark
 		// the session so the matching renderer can switch to live mode.
 		this.updateSession(conversationId, { executingToolCallId: toolCall.id });
+		updateReplyRun(conversationId, (run) => ({ startedTools: [...run.startedTools, toolCall.id] }));
 
 		try {
 			execution =
@@ -836,7 +872,11 @@ class AgenticStore {
 			if (isAbortError(error)) throw error;
 
 			execution = {
-				content: `Error: ${error instanceof Error ? error.message : String(error)}`,
+				content:
+					// fork: a locked phone drops the call, not the tool: the server may well have run it
+					error instanceof TypeError && wasAway()
+						? withLostResult()
+						: `Error: ${error instanceof Error ? error.message : String(error)}`,
 				isError: true
 			};
 		} finally {
@@ -847,18 +887,9 @@ class AgenticStore {
 		const { attachments, cleanedResult } = this.extractBase64Attachments(execution.content);
 
 		return {
-			content: cleanedResult,
-			details: attachments,
+			...(await this.toToolResult(cleanedResult, attachments, effectiveModel)),
 			durationMs,
-			isError: execution.isError,
-			parts: await toolResultMediaParts(
-				attachments,
-				{
-					audio: modelsStore.props.modelSupportsAudio(effectiveModel),
-					vision: modelsStore.props.modelSupportsVision(effectiveModel)
-				},
-				IMAGE.MAX_MEGAPIXELS
-			)
+			isError: execution.isError
 		};
 	}
 
@@ -921,10 +952,43 @@ class AgenticStore {
 	 * ChatService as the harness's inference client: one streamed completion
 	 * per turn, its callbacks turned into events.
 	 */
-	private inferenceClient(options: AgenticFlowOptions, conversationId: string): InferenceClient {
+	private inferenceClient(
+		options: AgenticFlowOptions,
+		conversationId: string,
+		resume?: AgenticResume
+	): InferenceClient {
+		// fork: both stand in for the run's first request only
+		let storedTurn = resume?.turn;
+		let rejoinRequestId = options.rejoinRequestId;
+
 		return {
 			stream: ({ messages, signal, tools }) => {
 				const events = createAsyncQueue<InferenceEvent>();
+
+				if (storedTurn) {
+					const { content, reasoningContent, timings, toolCalls } = storedTurn;
+
+					storedTurn = undefined;
+
+					if (reasoningContent)
+						events.push({ delta: reasoningContent, type: InferenceEventType.REASONING });
+
+					if (content) events.push({ delta: content, type: InferenceEventType.TEXT });
+
+					if (timings) events.push({ timings, type: InferenceEventType.TIMINGS });
+
+					events.push({
+						toolCalls: JSON.parse(toolCalls || '[]'),
+						type: InferenceEventType.TOOL_CALLS
+					});
+					events.close();
+
+					return events;
+				}
+
+				const rejoined = rejoinRequestId;
+
+				rejoinRequestId = undefined;
 
 				// a response the server stopped at the end of the context did not fit: no answer
 				let reachedContextEnd = false;
@@ -974,6 +1038,7 @@ class AgenticStore {
 								/* Ignore parse errors during streaming */
 							}
 						},
+						rejoinRequestId: rejoined,
 						stream: true,
 						tools
 					},
@@ -1043,6 +1108,25 @@ class AgenticStore {
 		for (const provider of toolsStore.providers) await provider.prepare?.();
 
 		return toolsStore.getEnabledToolsForLLM(disabledTools, disabledToolCategories);
+	}
+
+	private async toToolResult(
+		content: string,
+		attachments: DatabaseMessageExtra[],
+		effectiveModel: string
+	): Promise<ToolResult> {
+		return {
+			content,
+			details: attachments,
+			parts: await toolResultMediaParts(
+				attachments,
+				{
+					audio: modelsStore.props.modelSupportsAudio(effectiveModel),
+					vision: modelsStore.props.modelSupportsVision(effectiveModel)
+				},
+				IMAGE.MAX_MEGAPIXELS
+			)
+		};
 	}
 
 	private updateSession(conversationId: string, update: Partial<AgenticSession>): void {

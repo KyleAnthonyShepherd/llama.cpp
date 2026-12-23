@@ -493,6 +493,8 @@ export interface ApiModelsUnloadResponse {
  */
 export interface ApiStreamSession {
 	conversation_id: string;
+	/** fork: the X-Stream-Request-Id the request came with; missing on other servers */
+	request_id?: string;
 	is_done: boolean;
 	total_bytes: number;
 	started_at: number;

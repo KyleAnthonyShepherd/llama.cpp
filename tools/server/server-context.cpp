@@ -6940,9 +6940,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_results(
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior
         // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
-        auto first_result = rd.next(req.should_stop);
+        // fork: a resumable stream outlives its client from the start: a phone that locks while its request waits for
+        // the first result must find the reply when it comes back
+        const auto should_stop = [&res]() { return res->should_stop(); };
+        auto first_result = rd.next(should_stop);
         if (first_result == nullptr) {
-            GGML_ASSERT(req.should_stop());
+            GGML_ASSERT(should_stop());
             return res; // connection is closed
         }
 

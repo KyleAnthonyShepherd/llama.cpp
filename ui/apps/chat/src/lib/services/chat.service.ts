@@ -13,9 +13,9 @@ import {
 	API_STREAM,
 	CONTROL_ACTION,
 	HEADERS,
-	IMAGE_SAVED_NOTE_PREFIX,
 	HTTP_STATUS,
 	IMAGE,
+	IMAGE_SAVED_NOTE_PREFIX,
 	LEGACY_AGENTIC_REGEX,
 	SSE_DATA_PREFIX,
 	SSE_DONE_MARKER,
@@ -25,6 +25,8 @@ import {
 	STREAM_RESUME_LOCALSTORAGE_KEY_PREFIX,
 	STREAM_RESUME_MAX_ATTEMPTS,
 	STREAM_RESUME_RETRY_MS,
+	STREAM_RESUME_TIMEOUT_MS,
+	STREAM_SILENCE_KICK_MS,
 	STREAM_VISIBILITY_KICK_MS
 } from '#lib/constants/index.ts';
 import {
@@ -57,8 +59,14 @@ import {
 	imageContentPart,
 	toolResultMediaParts
 } from '#lib/utils/media-content-parts.ts';
+import {
+	fetchHeadersWithin,
+	openResumable,
+	waitUntilReachable
+} from '#lib/utils/resumable-request.ts';
 import { serverUrl } from '#lib/utils/server-config.ts';
 import { streamIdentity } from '#lib/utils/stream-identity.ts';
+import { uuid } from '#lib/utils/uuid.ts';
 
 /** How stored messages are shaped for the model a request goes to. */
 export interface ApiMessageConversionOptions {
@@ -75,6 +83,12 @@ interface ResumableStreamState {
 	// model frozen at POST time, lets a reload rebuild the exact conv::model identity the
 	// server keyed the session under. null when the POST carried no explicit model
 	model?: string | null;
+
+	// fork: id of the request whose reply this is
+	requestId?: string;
+
+	// fork: what the reply starts with that the server does not stream (a prefill)
+	prefix?: { content: string; reasoning: string };
 }
 
 function streamStorageKey(conversationId: string): string {
@@ -111,7 +125,7 @@ export class ChatService {
 			const url = model
 				? `${serverUrl(API_SLOTS.LIST)}?model=${encodeURIComponent(model)}`
 				: serverUrl(API_SLOTS.LIST);
-			const res = await fetch(url, { signal });
+			const res = await fetch(url, { headers: getAuthHeaders(), signal });
 
 			if (!res.ok) return true;
 
@@ -400,6 +414,32 @@ export class ChatService {
 		return resp;
 	}
 
+	/**
+	 * fork: the reply of one request, read from its start. 'none' when the server answered and does
+	 * not have it (it never got the request, restarted, or dropped the reply), throws while the
+	 * server cannot be reached.
+	 */
+	static async findReply(
+		conversationId: string,
+		requestId: string,
+		model?: string | null
+	): Promise<Response | 'none'> {
+		const id = streamIdentity(conversationId, model);
+		const sessions = await ChatService.lookupStreamSessions([id]);
+
+		if (!sessions.some((s) => s.conversation_id === id && s.request_id === requestId)) {
+			return 'none';
+		}
+
+		const response = await fetchHeadersWithin(
+			ChatService.buildStreamUrl(id, 0),
+			STREAM_RESUME_TIMEOUT_MS
+		);
+
+		// the start of a very long reply can be gone from the server's buffer (400)
+		return response.ok ? response : 'none';
+	}
+
 	// write a throttled-but-not-yet-persisted offset immediately; used at
 	// resume boundaries and on pagehide/visibilitychange so the persisted
 	// offset is the freshest one when it matters
@@ -604,9 +644,23 @@ export class ChatService {
 			if (conversationId) ChatService.flushStreamState(conversationId);
 		};
 
+		// fork: a socket can die without a word; the server's pings make silence tell
+		let silenceTimer: ReturnType<typeof setInterval> | undefined;
+
 		if (typeof document !== 'undefined') {
 			document.addEventListener('visibilitychange', onVisibilityChange);
 			window.addEventListener('pagehide', onPageHide);
+
+			if (conversationId) {
+				silenceTimer = setInterval(() => {
+					if (streamFinished || document.visibilityState !== 'visible') return;
+
+					if (Date.now() - lastByteAt > STREAM_SILENCE_KICK_MS) {
+						lastByteAt = Date.now();
+						reader!.cancel().catch(() => {});
+					}
+				}, STREAM_VISIBILITY_KICK_MS);
+			}
 		}
 
 		try {
@@ -784,7 +838,7 @@ export class ChatService {
 				// page is in front and online again, and a failed try is repeated a few times before
 				// the reply is given up on; the server keeps the session meanwhile
 				while (resumeAttempts < STREAM_RESUME_MAX_ATTEMPTS) {
-					await ChatService.waitUntilReachable(abortSignal);
+					await waitUntilReachable(abortSignal);
 
 					if (abortSignal?.aborted) break;
 
@@ -881,6 +935,7 @@ export class ChatService {
 			if (typeof document !== 'undefined') {
 				document.removeEventListener('visibilitychange', onVisibilityChange);
 				window.removeEventListener('pagehide', onPageHide);
+				clearInterval(silenceTimer);
 			}
 
 			try {
@@ -889,6 +944,32 @@ export class ChatService {
 				/* ignore */
 			}
 		}
+	}
+
+	/** fork: whether the server has the reply of this request, null while it cannot be reached. */
+	static async hasReply(
+		conversationId: string,
+		requestId: string,
+		model?: string | null
+	): Promise<boolean | null> {
+		const id = streamIdentity(conversationId, model);
+
+		for (let attempt = 1; attempt <= STREAM_RESUME_MAX_ATTEMPTS; attempt++) {
+			await waitUntilReachable();
+
+			try {
+				const sessions = await ChatService.lookupStreamSessions([id]);
+
+				return sessions.some((s) => s.conversation_id === id && s.request_id === requestId);
+			} catch (error) {
+				// a server that answers is reachable: it is loading its model, or wants a key
+				if (error instanceof ApiError) return null;
+			}
+
+			await ChatService.sleep(attempt * STREAM_RESUME_RETRY_MS);
+		}
+
+		return null;
 	}
 
 	/**
@@ -1063,7 +1144,7 @@ export class ChatService {
 		const id = streamIdentity(conversationId, model);
 		const url = ChatService.buildStreamUrl(id, from);
 
-		return await fetch(url, { headers: getAuthHeaders(), method: 'GET', signal });
+		return await fetchHeadersWithin(url, STREAM_RESUME_TIMEOUT_MS, signal);
 	}
 
 	/**
@@ -1481,6 +1562,7 @@ export class ChatService {
 		const prefillContent = responsePrefill || '';
 		const hasPrefill =
 			!continueFinalMessage &&
+			!options.rejoinRequestId &&
 			(prefillReasoning !== '' || prefillContent !== '') &&
 			normalizedMessages[normalizedMessages.length - 1]?.role === MessageRole.USER;
 		// both prefills in one request would close the thinking block right after the
@@ -1503,6 +1585,10 @@ export class ChatService {
 		}
 
 		// the server streams only new tokens, so the prefill is shown and stored here
+		const rejoinPrefix =
+			options.rejoinRequestId && conversationId
+				? ChatService.getStreamState(conversationId)?.prefix
+				: undefined;
 		const completeWithPrefill: typeof onComplete =
 			hasPrefill && onComplete
 				? (content: string, reasoning?: string, timings?: ChatMessageTimings, toolCalls?: string) =>
@@ -1617,19 +1703,41 @@ export class ChatService {
 			// tag streaming requests with the conversation id, this single header is the opt in for the
 			// server side replay buffer and powers discoverActiveStream on tab reopen. with an explicit
 			// model the ::model suffix keeps the per model session distinct
+			let requestId = '';
+
 			if (stream && conversationId) {
+				requestId = options.rejoinRequestId ?? uuid();
 				headers[HEADERS.X_CONVERSATION_ID_HEADER] = streamIdentity(conversationId, options.model);
+				headers[HEADERS.X_STREAM_REQUEST_ID_HEADER] = requestId;
+
 				// persist the pending stream before the fetch: a reload during the model load or
 				// the prompt processing must still find its way back to the session once it exists
-				ChatService.saveStreamState(conversationId, 0, options.model ?? null);
+				if (!options.rejoinRequestId) {
+					ChatService.writeStreamState(conversationId, 0, options.model ?? null, {
+						prefix: hasPrefill ? { content: prefillContent, reasoning: reasoningSoFar } : undefined,
+						requestId
+					});
+				}
+
+				options.onRequestId?.(requestId);
 			}
 
-			const response = await fetch(serverUrl(API_CHAT.COMPLETIONS), {
-				body: JSON.stringify(requestBody),
-				headers,
-				method: 'POST',
-				signal
-			});
+			const send = (sendSignal?: AbortSignal) =>
+				fetch(serverUrl(API_CHAT.COMPLETIONS), {
+					body: JSON.stringify(requestBody),
+					headers,
+					method: 'POST',
+					signal: sendSignal
+				});
+			const response =
+				stream && conversationId
+					? await openResumable({
+							findReply: () => ChatService.findReply(conversationId, requestId, options.model),
+							isRejoin: !!options.rejoinRequestId,
+							send,
+							signal
+						})
+					: await send(signal);
 
 			if (!response.ok) {
 				// a rejected request (including one cancelled by a stop during the model load)
@@ -1648,6 +1756,10 @@ export class ChatService {
 			}
 
 			if (stream) {
+				if (rejoinPrefix?.reasoning) onReasoningChunk?.(rejoinPrefix.reasoning);
+
+				if (rejoinPrefix?.content) onChunk?.(rejoinPrefix.content);
+
 				if (hasPrefill) {
 					// the thinking phase already showed the reasoning prefill
 					if (prefillReasoning && !twoPhasePrefill) onReasoningChunk?.(prefillReasoning);
@@ -2030,21 +2142,6 @@ export class ChatService {
 		}
 	}
 
-	/** Resolves after `ms`, or at once when the signal aborts. */
-	private static sleep(ms: number, signal?: AbortSignal): Promise<void> {
-		return new Promise((resolve) => {
-			const timer = setTimeout(done, ms);
-
-			function done() {
-				clearTimeout(timer);
-				signal?.removeEventListener('abort', done);
-				resolve();
-			}
-
-			signal?.addEventListener('abort', done, { once: true });
-		});
-	}
-
 	/**
 	 * Runs the thinking half of a two-prefill turn: the model continues the
 	 * thinking prefill, and the stream is cut the moment the first answer token
@@ -2132,6 +2229,21 @@ export class ChatService {
 		return { finished, reasoning };
 	}
 
+	/** Resolves after `ms`, or at once when the signal aborts. */
+	private static sleep(ms: number, signal?: AbortSignal): Promise<void> {
+		return new Promise((resolve) => {
+			const timer = setTimeout(done, ms);
+
+			function done() {
+				clearTimeout(timer);
+				signal?.removeEventListener('abort', done);
+				resolve();
+			}
+
+			signal?.addEventListener('abort', done, { once: true });
+		});
+	}
+
 	/**
 	 * Strips legacy inline reasoning content tags from message content.
 	 * Handles both plain string content and multipart content arrays.
@@ -2155,44 +2267,21 @@ export class ChatService {
 		});
 	}
 
-	/**
-	 * Resolves once the page can reach the server again: in front and online. A hidden page is
-	 * throttled or frozen and an offline one cannot fetch, so a request made then only burns a try.
-	 * Resolves at once where there is no document, and when the signal aborts.
-	 */
-	private static waitUntilReachable(signal?: AbortSignal): Promise<void> {
-		const isReachable = () =>
-			typeof document === 'undefined' ||
-			(document.visibilityState === 'visible' && navigator.onLine !== false);
-
-		if (isReachable() || signal?.aborted) return Promise.resolve();
-
-		return new Promise((resolve) => {
-			function check() {
-				if (!isReachable() && !signal?.aborted) return;
-
-				document.removeEventListener('visibilitychange', check);
-				window.removeEventListener('online', check);
-				signal?.removeEventListener('abort', check);
-				resolve();
-			}
-
-			document.addEventListener('visibilitychange', check);
-			window.addEventListener('online', check);
-			signal?.addEventListener('abort', check, { once: true });
-		});
-	}
-
 	// write the resume state straight to localStorage, bypassing the throttle
 	private static writeStreamState(
 		conversationId: string,
 		bytesReceived: number,
-		model?: string | null
+		model?: string | null,
+		reply?: Pick<ResumableStreamState, 'prefix' | 'requestId'>
 	): void {
 		try {
+			// a later offset is still the same reply
+			const { prefix, requestId } = reply ?? ChatService.getStreamState(conversationId) ?? {};
 			const state: ResumableStreamState = {
 				bytesReceived,
 				model: model ?? null,
+				prefix,
+				requestId,
 				updatedAt: Date.now()
 			};
 

@@ -194,6 +194,17 @@ export interface AgenticFlowParams {
 	toolPolicy?: AgenticToolPolicy;
 	/** Exact tool list to send, in place of the policy's (a chat that wears a hat) */
 	tools?: OpenAIToolDefinition[];
+	/** fork: take up a run whose page is gone, at its last finished turn */
+	resume?: AgenticResume;
+}
+
+/** fork: a finished turn whose tool calls did not all run before the page went away */
+export interface AgenticResume {
+	turn: DatabaseMessage;
+	/** The stored results of the turn, by tool call id. */
+	results: Map<string, DatabaseMessage>;
+	/** Tool calls that were sent and never answered: they are not sent twice. */
+	interrupted: Set<string>;
 }
 
 /**
