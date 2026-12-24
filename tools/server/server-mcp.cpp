@@ -562,11 +562,13 @@ static bool mcp_write_all(FILE * f, const std::string & data, std::atomic<bool> 
     HANDLE h      = (HANDLE) _get_osfhandle(_fileno(f));
     DWORD  nowait = PIPE_NOWAIT;
     SetNamedPipeHandleState(h, &nowait, NULL, NULL);
+    auto t_progress = std::chrono::steady_clock::now();
     while (total < data.size() && running.load()) {
         DWORD written = 0;
         BOOL  ok      = WriteFile(h, data.data() + total, (DWORD) (data.size() - total), &written, NULL);
         if (ok && written > 0) {
             total += written;
+            t_progress = std::chrono::steady_clock::now();
             continue;
         }
         if (!ok) {
@@ -575,8 +577,12 @@ static bool mcp_write_all(FILE * f, const std::string & data, std::atomic<bool> 
                 return false;
             }
         }
-        // backpressure (pipe full) is rare for small JSON-RPC frames; sleep rather than spin.
         // no writable-wait exists for a PIPE_NOWAIT anonymous pipe, so this polls like the POSIX poll() path.
+        // the pipe holds only 4 KB: a sleep at each refill limits a large message (file upload) to 0.5 MB/s, so sleep only when the child stops reading
+        if (std::chrono::steady_clock::now() - t_progress < std::chrono::milliseconds(20)) {
+            std::this_thread::yield();
+            continue;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 #else
