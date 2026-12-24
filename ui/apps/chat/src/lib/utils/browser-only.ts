@@ -22,7 +22,7 @@ export {
 export { parseFilesToMessageExtras } from './convert-files-to-extra';
 
 // File upload processing utilities (depends on pdf-processing, image-to-png)
-export { processFilesToChatUploaded } from './process-uploaded-files';
+export { processFilesToChatUploaded, saveFilesForTools } from './process-uploaded-files';
 
 // Image to PNG utilities for SVG and WebP (Canvas/Image API)
 export {

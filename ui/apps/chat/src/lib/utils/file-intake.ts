@@ -1,7 +1,10 @@
+import { isLikelyTextFile } from './text-files';
 import {
+	DEFAULT_BINARY_DETECTION_OPTIONS,
 	FILE_INTAKE_EXTENSIONS,
 	FILE_INTAKE_FONT_SEPARATOR,
 	FILE_INTAKE_MAX_BYTES,
+	FILE_INTAKE_MAX_INLINE_TEXT_BYTES,
 	FILE_INTAKE_NEEDS_FONTS_PREFIX,
 	FILE_INTAKE_NOTE_PREFIX,
 	FILE_INTAKE_SAVED_PREFIX,
@@ -24,6 +27,17 @@ export function isFileIntakeCandidate(filename: string): boolean {
 	const lower = filename.toLowerCase();
 
 	return FILE_INTAKE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+/** Whether a file of no known type goes to disk: it is not text, or it is too long for the message. */
+export async function isUnreadableAsText(file: File): Promise<boolean> {
+	if (!toolsStore.fileIntakeTool) return false;
+
+	if (file.size > FILE_INTAKE_MAX_INLINE_TEXT_BYTES) return true;
+
+	const start = await file.slice(0, DEFAULT_BINARY_DETECTION_OPTIONS.prefixLength).text();
+
+	return !isLikelyTextFile(start);
 }
 
 function readFileAsBase64(file: File): Promise<string> {

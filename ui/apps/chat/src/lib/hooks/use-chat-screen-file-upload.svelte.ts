@@ -12,12 +12,15 @@ import {
 	MARKDOWN_LINK_TARGET_END,
 	MENTION_ATTACH_ERROR
 } from '#lib/constants/index.ts';
+import { FileTypeCategory } from '#lib/enums/index.ts';
 import { ReadMediaService } from '#lib/services/read-media.service.ts';
-import { processFilesToChatUploaded } from '#lib/utils/browser-only.ts';
+import { toolsStore } from '#lib/stores/tools.svelte.ts';
+import { processFilesToChatUploaded, saveFilesForTools } from '#lib/utils/browser-only.ts';
 import {
 	encodeFileLinkPath,
 	filterFilesByModalities,
 	getAttachableMimeTypeByExtension,
+	getFileTypeCategory,
 	isFileTypeSupported,
 	isFileTypeSupportedByModel
 } from '#lib/utils/index.ts';
@@ -71,7 +74,12 @@ export function useChatScreenFileUpload(options: UseChatScreenFileUploadOptions)
 			generallySupported,
 			options.capabilities()
 		);
-		const allUnsupportedFiles = [...generallyUnsupported, ...unsupportedFiles];
+		// audio and video the model cannot take are still of use to its tools
+		const filesForTools = toolsStore.fileIntakeTool
+			? unsupportedFiles.filter((file) => getFileTypeCategory(file.type) !== FileTypeCategory.IMAGE)
+			: [];
+		const rejectedFiles = unsupportedFiles.filter((file) => !filesForTools.includes(file));
+		const allUnsupportedFiles = [...generallyUnsupported, ...rejectedFiles];
 
 		if (allUnsupportedFiles.length > 0) {
 			const supportedTypes: string[] = ['text files', 'PDFs'];
@@ -86,17 +94,17 @@ export function useChatScreenFileUpload(options: UseChatScreenFileUploadOptions)
 			fileErrorData = {
 				generallyUnsupported,
 				modalityReasons,
-				modalityUnsupported: unsupportedFiles,
+				modalityUnsupported: rejectedFiles,
 				supportedTypes
 			};
 			showFileErrorDialog = true;
 		}
 
-		if (supportedFiles.length > 0) {
-			const processed = await processFilesToChatUploaded(
-				supportedFiles,
-				options.activeModelId() ?? undefined
-			);
+		if (supportedFiles.length > 0 || filesForTools.length > 0) {
+			const processed = [
+				...(await processFilesToChatUploaded(supportedFiles, options.activeModelId() ?? undefined)),
+				...(await saveFilesForTools(filesForTools))
+			];
 
 			// the mention may be gone again by the time the file is processed
 			if (mentionPath && !isMentioned(mentionPath)) return;

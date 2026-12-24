@@ -1,11 +1,21 @@
-import { isFileIntakeCandidate, saveFileThroughIntake, startImageSave } from './file-intake';
 import { isServerDecodableAudio } from './audio-format';
 import { convertToWav, createAudioFile } from './audio-recording';
+import {
+	isFileIntakeCandidate,
+	isUnreadableAsText,
+	saveFileThroughIntake,
+	startImageSave
+} from './file-intake';
 import { heicFileToJpegDataUrl, isHeicMimeType } from './heic-to-jpeg';
 import { imageBase64UrlToPngDataUrl, isSvgMimeType, isWebpMimeType } from './image-to-png';
 import { convertPdfToText, convertPdfToTextAndThumbnail } from './pdf-processing';
 import { SETTINGS_KEYS } from '#lib/constants/index.ts';
-import { FileExtensionAudio, FileTypeCategory, MimeTypeAudio, MimeTypeText } from '#lib/enums/index.ts';
+import {
+	FileExtensionAudio,
+	FileTypeCategory,
+	MimeTypeAudio,
+	MimeTypeText
+} from '#lib/enums/index.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { getFileTypeCategory } from '#lib/utils/index.ts';
@@ -41,6 +51,40 @@ function readFileAsUTF8(file: File): Promise<string> {
 	});
 }
 
+function toUploadedFile(file: File): ChatUploadedFile {
+	return {
+		file,
+		id: Date.now().toString() + Math.random().toString(36).substr(2, 9),
+		name: file.name,
+		size: file.size,
+		type: file.type
+	};
+}
+
+/** Save files on the server for the tools: each attachment is a text note with the saved path. */
+export async function saveFilesForTools(files: File[]): Promise<ChatUploadedFile[]> {
+	const results: ChatUploadedFile[] = [];
+
+	for (const file of files) {
+		try {
+			const textContent = await saveFileThroughIntake(file);
+
+			results.push({
+				...toUploadedFile(file),
+				file: new File([textContent], file.name, { type: MimeTypeText.PLAIN }),
+				textContent,
+				type: MimeTypeText.PLAIN
+			});
+		} catch (err) {
+			const reason = err instanceof Error ? err.message : String(err);
+
+			toast.error(`Could not attach "${file.name}": ${reason}`, { duration: 8000 });
+		}
+	}
+
+	return results;
+}
+
 /**
  * Process uploaded files into ChatUploadedFile format with previews and content
  *
@@ -49,6 +93,7 @@ function readFileAsUTF8(file: File): Promise<string> {
  * - Text files: UTF-8 content extraction
  * - PDFs: Extracted text, plus a first page to look at when the model gets the pages
  * - Audio: Base64 data URLs for preview
+ * - Anything else: saved on the server for the tools, when it has a file intake tool
  *
  * @param files - Array of File objects to process
  * @returns Promise resolving to array of ChatUploadedFile objects
@@ -60,34 +105,13 @@ export async function processFilesToChatUploaded(
 	const results: ChatUploadedFile[] = [];
 
 	for (const file of files) {
-		const id = Date.now().toString() + Math.random().toString(36).substr(2, 9);
-		const base: ChatUploadedFile = {
-			file,
-			id,
-			name: file.name,
-			size: file.size,
-			type: file.type
-		};
+		const base = toUploadedFile(file);
 
 		try {
 			const isImage = getFileTypeCategory(file.type) === FileTypeCategory.IMAGE;
 
 			if (!isImage && isFileIntakeCandidate(file.name)) {
-				try {
-					const textContent = await saveFileThroughIntake(file);
-
-					// from here on the attachment is a text note that carries the saved path
-					results.push({
-						...base,
-						file: new File([textContent], file.name, { type: MimeTypeText.PLAIN }),
-						textContent,
-						type: MimeTypeText.PLAIN
-					});
-				} catch (err) {
-					const reason = err instanceof Error ? err.message : String(err);
-
-					toast.error(`Could not attach "${file.name}": ${reason}`, { duration: 8000 });
-				}
+				results.push(...(await saveFilesForTools([file])));
 
 				continue;
 			}
@@ -118,7 +142,7 @@ export async function processFilesToChatUploaded(
 					}
 				}
 
-				startImageSave(id, file);
+				startImageSave(base.id, file);
 				results.push({ ...base, preview });
 			} else if (getFileTypeCategory(file.type) === FileTypeCategory.PDF) {
 				// Show suggestion toast if vision model is available but PDF as image is disabled
@@ -195,6 +219,8 @@ export async function processFilesToChatUploaded(
 				const preview = await readFileAsDataUrl(file);
 
 				results.push({ ...base, preview });
+			} else if (await isUnreadableAsText(file)) {
+				results.push(...(await saveFilesForTools([file])));
 			} else {
 				// Fallback: treat unknown files as text
 				try {

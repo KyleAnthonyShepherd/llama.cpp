@@ -11,7 +11,11 @@ export const FILE_INTAKE_EXTENSIONS = ['.docx', '.pptx'];
 
 export const FONT_INTAKE_EXTENSIONS = ['.ttf', '.otf', '.ttc'];
 
-export const FILE_INTAKE_MAX_BYTES = 32 * 1024 * 1024;
+// llama-server refuses a request body over 100 MB, and base64 adds a third
+export const FILE_INTAKE_MAX_BYTES = 72 * 1024 * 1024;
+
+// a longer text does not fit in the context, so it is saved for the tools too
+export const FILE_INTAKE_MAX_INLINE_TEXT_BYTES = 1024 * 1024;
 
 // the tool answers "saved: <absolute path>", then "needs-fonts: A | B" when the server lacks fonts
 export const FILE_INTAKE_SAVED_PREFIX = 'saved: ';
