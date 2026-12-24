@@ -44,6 +44,7 @@
 		serverStore,
 		settingsStore,
 		tabsStore,
+		toolsStore,
 		uiStore,
 		versionStore
 	} from '#lib/stores/index.ts';
@@ -286,6 +287,18 @@
 				settingsStore.syncWithServerDefaults();
 			});
 		}
+	});
+
+	// The tool list is asked for once at startup. That fails without the API key or while the
+	// model loads: ask again when the server answers
+	$effect(() => {
+		if (!serverStore.props) return;
+
+		untrack(() => {
+			if (toolsStore.error && !toolsStore.isToolsEndpointUnreachable) {
+				void toolsStore.fetchServerTools();
+			}
+		});
 	});
 
 	// Inject custom CSS at runtime through an attachment on the head style node, which reruns when
