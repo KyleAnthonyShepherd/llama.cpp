@@ -3112,6 +3112,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kv_spill_margin = value;
         }
     ).set_env("LLAMA_ARG_KV_SPILL_MARGIN"));
+    add_opt(common_arg( // fork
+        {"--gpu-lease-weights"},
+        "a GPU lease (POST /gpu/lease with \"weights\": true) may also take the memory of the model's weights when the rest is "
+        "not enough. They wait in host memory and come back at the release (default: off)",
+        [](common_params & params) {
+            params.gpu_lease_weights = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_GPU_LEASE_WEIGHTS"));
     add_opt(common_arg(
         {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
         "how to split the model across multiple GPUs, one of:\n"

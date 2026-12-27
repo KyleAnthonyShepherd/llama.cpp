@@ -1062,6 +1062,7 @@ struct llama_model {
     bool no_host()  const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+    std::vector<ggml_backend_buffer_t> weight_buffers() const; // fork: see llama-lease.h
 
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
     size_t lazy_size() const;

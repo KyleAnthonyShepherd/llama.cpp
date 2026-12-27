@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-lease.h" // fork
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -2186,6 +2187,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                const llama_evictable_scope evictable(buft); // fork: a GPU lease can lend the weights
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
             }
             if (buf == nullptr) {
@@ -2767,6 +2769,16 @@ bool llama_model::no_alloc() const {
 
 bool llama_model::no_host() const {
     return params.no_host;
+}
+
+std::vector<ggml_backend_buffer_t> llama_model::weight_buffers() const { // fork
+    std::vector<ggml_backend_buffer_t> res;
+    for (const auto & [_, bufs] : pimpl->ctxs_bufs) {
+        for (const auto & buf : bufs) {
+            res.push_back(buf.get());
+        }
+    }
+    return res;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {

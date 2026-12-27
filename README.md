@@ -98,7 +98,7 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 
 | What | Flags | Notes |
 |---|---|---|
-| pause, resume and interject a running reply; lend the server's VRAM to another program for a while (grant, renew, release, expiry) and take it back | `POST /v1/chat/completions/control`, `GET`/`POST /gpu/lease` | the CUDA pool can report, reserve and trim its memory. `PLAN-gpu-lease.md` |
+| pause, resume and interject a running reply; lend the server's VRAM to another program for a while (grant, renew, release, expiry) and take it back, the model's fixed weights too if asked | `POST /v1/chat/completions/control`, `GET`/`POST /gpu/lease`, `--gpu-lease-weights` | the CUDA pool can report, reserve and trim its memory. `PLAN-gpu-lease.md` |
 | free VRAM read from NVML, and a learned "keep free" amount after the Windows driver first refuses an allocation | | WDDM refuses allocations with ~350 MiB still free |
 
 ### Models this fork adds or extends

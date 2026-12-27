@@ -134,6 +134,14 @@
         // a spill reserves the graph again
         trimmed += llama_pool_trim(ctx_tgt);
 
+        // the weights are the last to go: they cost a copy out and back, and host memory of their size
+        if (req.weights && params_base.gpu_lease_weights && std::min(llama_vram_free(ctx_tgt), vram_budget_free()) < req.bytes) {
+            l.weights = llama_weights_evict(ctx_tgt);
+            if (ctx_dft && ctx_dft != ctx_tgt) {
+                l.weights += llama_weights_evict(ctx_dft);
+            }
+        }
+
         const size_t vram_free = llama_vram_free(ctx_tgt);
         const size_t budget    = vram_budget_free();
         const size_t freed     = vram_free != SIZE_MAX && vram_free > vram_free_0 ? vram_free - vram_free_0 : 0;
@@ -142,16 +150,18 @@
 
         const int64_t took_ms = (ggml_time_us() - t_start) / 1000;
 
-        SRV_INF("gpu lease %s granted to '%s': %zu MiB asked for, free %" PRId64 " -> %" PRId64 " MiB (budget %" PRId64 " MiB)%s, %d slots paused, pools trimmed %zu MiB%s%s, took %" PRId64 " ms, ttl %" PRId64 " ms\n",
+        SRV_INF("gpu lease %s granted to '%s': %zu MiB asked for, free %" PRId64 " -> %" PRId64 " MiB (budget %" PRId64 " MiB)%s, %d slots paused, pools trimmed %zu MiB%s%s%s, took %" PRId64 " ms, ttl %" PRId64 " ms\n",
                 l.id.c_str(), l.holder.c_str(), req.bytes / (1024*1024), vram_mib(vram_free_0), vram_mib(vram_free), vram_mib(budget),
                 partial ? ", PARTIAL" : "", n_paused, trimmed / (1024*1024),
                 l.aside->n_hot_room >= 0 ? string_format(", hot store at %d slots", l.aside->n_hot_room).c_str() : "",
                 l.aside->kv_spilled || l.dft_spilled ? ", KV cache moved out" : "",
+                l.weights > 0 ? string_format(", %zu MiB of weights moved out", l.weights / (1024*1024)).c_str() : "",
                 took_ms, req.ttl_ms);
 
         json res = gpu_lease_status();
         res["freed"]   = freed;
         res["partial"] = partial;
+        res["weights"] = l.weights;
         res["took_ms"] = took_ms;
         return res;
     }
@@ -163,6 +173,16 @@
 
         const int64_t t_start = ggml_time_us();
         const int64_t held_ms = (t_start - l.t_grant_us) / 1000;
+
+        // first of all, nothing works without them. A holder that did not let go in time is waited for
+        if (l.weights > 0) {
+            for (int i = 0; !llama_weights_restore(ctx_tgt, 10000) || (ctx_dft && ctx_dft != ctx_tgt && !llama_weights_restore(ctx_dft, 10000)); i++) {
+                SRV_ERR("the weights do not fit back on the device after the lease of '%s', still waiting\n", l.holder.c_str());
+                if (i >= 11) {
+                    GGML_ABORT("the device memory lent to '%s' did not come back in two minutes", l.holder.c_str());
+                }
+            }
+        }
 
         if (l.dft_spilled) {
             llama_kv_unspill(ctx_dft, true);

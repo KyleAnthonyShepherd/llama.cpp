@@ -374,3 +374,52 @@ Uncommitted on `master` (main folder). Test rig and its README: `I:\Kyle_Shepher
 - **Phase 0 with the real Moonshine** (items 2-4: its working set, its upload time, what the hot store buys). The proxy says pausing is enough for the compute side; the memory side needs wisp's numbers.
 - **The holder's CUDA context.** A PyTorch process keeps its context (a few hundred MiB) and whatever the caching allocator holds until it exits, and WDDM charges it to the device while the 35B refits. If the butler should get the full hot store back between utterances, wisp has to run its GPU work in a short-lived child process, or accept the smaller store.
 - Kyle's `build-cuda` was not touched. The fork's other GPU builds (home server) need the 9.3 fix before they run a lease.
+
+---
+
+## 10. Phase 4: the weights can leave too (2026-12-27)
+
+Asked for by Kyle after toolbag's MOSS painter: a lease next to Qwen4-35B-A3B freed about 2 GB and left 3 GB behind, most of it the weights that are
+not experts (attention, `output`, gates: 2.3 GB). The native painter (mossimage.cpp) needs 2.7 GB for a 1 megapixel picture and up to 4.9 GB for an edit.
+
+### 10.1 Design
+
+- **Opt-in twice.** `--gpu-lease-weights` when the server starts (the weights must be allocated in a way that can be lent), and `"weights": true` in the
+  `POST /gpu/lease`. Even then they go last, only when the ubatch buffers, the hot store and the KV cache did not free `bytes`. A lease for
+  Moonshine (256 MiB) never touches them. The grant's answer has `"weights": <bytes lent>`.
+- **Same addresses.** With the flag, weight buffers are a reserved virtual range with memory mapped into it (`ggml-cuda-evict.inc`), as the scratch pool
+  is. Lending copies the range to host memory and unmaps it; the release maps new memory at the same place and copies back. No `tensor->data`
+  changes, so graphs, views and schedulers need to know nothing. Captured CUDA graphs are dropped all the same (9.3).
+- **Host memory:** as much as is lent, only while the lease lasts. The copy is taken from the device, not read from the file again: it is exact whatever the loader did.
+- **Order.** Grant: pools, ubatch, hot store, KV, weights. Release: weights first, then the rest as before.
+- **A holder that does not let go.** The release (or the expiry) waits for the memory, tells the log every ten seconds, and gives up with an abort after two
+  minutes: without weights the server can do nothing.
+- Not for HIP, not with `GGML_CUDA_P2P`, not for buffers under 8 MiB: those stay where they are.
+
+### 10.2 Files
+
+`ggml/src/ggml-cuda/ggml-cuda-evict.inc` (new), `ggml-cuda-devlaunch.inc` (evict and restore), hooks in `ggml-cuda.cu`; `src/llama-lease.{h,cpp}` (new), hooks in
+`llama-model.*`, `llama-context.h`, `llama-ext.h`; `server-context-control.inc` (grant and release), one field in `server-task.h`, the flag in `common/arg.cpp`.
+Test: `toolbag/tests/gpu_lease/weights_test.py PORT`. `ninja-build.bat` builds with several nvcc at once (the Visual Studio generator runs one).
+
+### 10.3 Measured
+
+2026-12-27, laptop (RTX 3060 6 GB, on mains), Qwen4-35B-A3B UD-Q4_K_S with Kyle's launch line plus `--gpu-lease-weights`:
+
+| What | Result |
+|---|---|
+| lease of 5000 MiB, as before | 1.9 GB freed, 3298 MiB still in use on the card |
+| the same with `"weights": true` | **4.3 GB freed, 940 MiB in use** (2358 MiB of weights moved out) |
+| grant / release | 0.6-1.0 s / 0.8-0.9 s, against 0.2 s / 0.4 s without the weights |
+| replies after the weights were away | word for word the same, also when the lease came in the middle of the reply, after an expired lease, and after a holder that let go 4 s late (`weights_test.py`, with `-ehs 0 --spec-type none`) |
+| contract tests (`ctl_test.py`: lease, lease_client_pause, pause_during_lease, expiry, expiry_idle, queued) | all pass |
+
+- **Why the integrity test needs other flags.** With the hot store and MTP this server does not repeat its own greedy reply even without any lease, so
+  comparing replies says nothing there. The code that moves the weights is the same in both.
+- With `-ehs 0` the fit puts 4150 MiB of weights on the card, and all of them move.
+- A holder that keeps the memory too long can leave the KV cache in host memory after the release ("NOT back" in the log). It comes back when idle, as before.
+
+### 10.4 Open
+
+- Not tried: the home server, two models at once, a lease while hydra heads run.
+- The host copy is ordinary memory. Pinned memory would copy faster, but pinning 2.4 GB takes longer than it saves for one lease.

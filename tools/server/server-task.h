@@ -257,6 +257,7 @@ struct server_task {
         std::string holder; // GRANT
         size_t      bytes  = 0;
         int64_t     ttl_ms = 0;
+        bool        weights = false; // GRANT: the model's weights may leave too
     };
     gpu_lease_req gpu_lease;
 

@@ -120,6 +120,9 @@ struct llama_context {
     // unmap what the scratch pools of the GPU backends do not use, see llama_pool_trim()
     size_t pool_trim();
 
+    // fork: for llama_weights_evict()
+    const std::vector<ggml_backend_t> & lease_backends() const { return backend_ptrs; }
+
     // a CUDA graph found no VRAM for its executable: give back one hot slot, so the graphs are made again
     void graph_oom_relief();
 

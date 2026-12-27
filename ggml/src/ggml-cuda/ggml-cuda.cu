@@ -1182,9 +1182,13 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+#include "ggml-cuda-evict.inc" // fork: buffers that a GPU lease can lend
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
+    size_t evict_mapped = 0;       // fork: size of the mapped range, 0 = from cudaMalloc
+    void * evict_host   = nullptr; // fork: the contents while the device memory is lent
     std::string name;
 
 #ifdef GGML_USE_HIP
@@ -1275,6 +1279,10 @@ struct ggml_backend_cuda_buffer_context {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
         }
 #endif // GGML_USE_HIP
+        if (evict_mapped > 0) { // fork
+            ggml_cuda_evict_free(dev_ptr, evict_mapped, evict_host);
+            return;
+        }
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1572,8 +1580,9 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
         return nullptr;
     }
 
-    void * dev_ptr;
-    cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    size_t evict_mapped = 0; // fork
+    void * dev_ptr = ggml_cuda_evict_alloc(buft_ctx->device, size, &evict_mapped);
+    cudaError_t err = dev_ptr ? cudaSuccess : ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -1582,6 +1591,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     }
 
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+    ctx->evict_mapped = evict_mapped; // fork
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
@@ -4735,6 +4745,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #endif
     if (strcmp(name, "ggml_backend_cuda_pool_trim") == 0) {
         return (void *)ggml_backend_cuda_pool_trim;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_evictable") == 0) { // fork
+        return (void *)ggml_backend_cuda_set_evictable;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_evict") == 0) { // fork
+        return (void *)ggml_backend_cuda_buffer_evict;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_restore") == 0) { // fork
+        return (void *)ggml_backend_cuda_buffer_restore;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

@@ -1361,6 +1361,7 @@ private:
 
         std::unique_ptr<vram_step_aside> aside;
         bool dft_spilled = false;
+        size_t weights = 0; // bytes of weights lent
 
         bool active() const { return !id.empty(); }
     } gpu_lease;
@@ -1645,6 +1646,7 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        llama_set_weights_evictable(params_base.gpu_lease_weights); // fork
         llama_init = common_init_from_params(params_base);
 
         model_tgt = llama_init->model();
@@ -7666,6 +7668,7 @@ void server_routes::init_routes() {
         op.bytes  = (size_t) bytes;
         op.ttl_ms = gpu_lease_ttl(body);
         op.holder = json_value(body, "holder", std::string("unnamed"));
+        op.weights = json_value(body, "weights", false); // fork
         return run_gpu_lease(req, std::move(res), std::move(op));
     };
 

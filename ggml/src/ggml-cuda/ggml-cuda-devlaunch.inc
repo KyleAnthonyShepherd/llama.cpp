@@ -64,6 +64,70 @@ static void ggml_backend_cuda_pool_trim(ggml_backend_t backend) {
 #endif // USE_CUDA_GRAPH
 }
 
+// Lend the device memory of a buffer (see ggml-cuda-evict.inc): its contents wait in host memory. Nothing may compute with
+// the buffer until ggml_backend_cuda_buffer_restore(). Returns the bytes freed, 0 when the buffer cannot be lent
+static size_t ggml_backend_cuda_buffer_evict(ggml_backend_t backend, ggml_backend_buffer_t buffer) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
+#ifdef USE_CUDA_GRAPH
+    // the addresses stay good, but a captured graph is not promised to survive an unmap. The next launch captures again
+    ggml_backend_cuda_synchronize(backend);
+    ((ggml_backend_cuda_context *) backend->context)->cuda_graphs.clear();
+#endif
+    if (!ggml_backend_buffer_is_cuda(buffer)) {
+        return 0;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ctx->evict_mapped == 0 || ctx->evict_host != nullptr) {
+        return 0;
+    }
+    ggml_cuda_set_device(ctx->device);
+    ggml_backend_cuda_synchronize(backend);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    void * host = malloc(ctx->evict_mapped);
+    if (host == nullptr) {
+        return 0;
+    }
+    if (cudaMemcpy(host, ctx->dev_ptr, ggml_backend_buffer_get_size(buffer), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        free(host);
+        return 0;
+    }
+    CU_CHECK(cuMemUnmap((CUdeviceptr) ctx->dev_ptr, ctx->evict_mapped));
+    ctx->evict_host = host;
+    return ctx->evict_mapped;
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(buffer);
+    return 0;
+#endif
+}
+
+// false: the device has no room yet, try again. True for a buffer that is not lent
+static bool ggml_backend_cuda_buffer_restore(ggml_backend_t backend, ggml_backend_buffer_t buffer) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
+    if (!ggml_backend_buffer_is_cuda(buffer)) {
+        return true;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ctx->evict_host == nullptr) {
+        return true;
+    }
+    ggml_cuda_set_device(ctx->device);
+    if (!ggml_cuda_evict_map(ctx->device, ctx->dev_ptr, ctx->evict_mapped)) {
+        return false;
+    }
+    CUDA_CHECK(cudaMemcpy(ctx->dev_ptr, ctx->evict_host, ggml_backend_buffer_get_size(buffer), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    free(ctx->evict_host);
+    ctx->evict_host = nullptr;
+#else
+    GGML_UNUSED(buffer);
+#endif
+    GGML_UNUSED(backend);
+    return true;
+}
+
 // true if the device runs this FLASH_ATTN_EXT op on the MMA kernel. Only the shapes and types are read,
 // so a caller can describe an op it is going to build
 static bool ggml_backend_cuda_fattn_uses_mma(ggml_backend_dev_t dev, const ggml_tensor * op) {

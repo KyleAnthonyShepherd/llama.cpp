@@ -187,6 +187,14 @@ LLAMA_API size_t llama_vram_free(const struct llama_context * ctx);
 // Waits for the backends. Returns the bytes unmapped.
 LLAMA_API size_t llama_pool_trim(struct llama_context * ctx);
 
+// Lend the device memory of the model's weights to another process (PLAN-gpu-lease.md section 10). Only for models loaded
+// after llama_set_weights_evictable(true). Between the two calls nothing may be decoded, by any context of the model.
+// Call evict once for each context (it also drops the context's captured graphs). Returns the bytes freed; the
+// weights wait in host memory. restore: false when the device had no room for timeout_ms, call it again then.
+LLAMA_API void   llama_set_weights_evictable(bool on);
+LLAMA_API size_t llama_weights_evict(struct llama_context * ctx);
+LLAMA_API bool   llama_weights_restore(struct llama_context * ctx, int64_t timeout_ms);
+
 // VRAM to keep free for a tenant outside the contexts of model that takes it for a while (an image
 // encode). A growing KV cache keeps it free on top of kv_spill_margin, and so does the expert hot
 // store when it refits. Nothing is freed by the call itself.
