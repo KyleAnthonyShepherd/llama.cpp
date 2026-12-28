@@ -1,5 +1,5 @@
 import { MS_PER_SECOND, STATS_UNITS } from '#lib/constants/index.ts';
-import { chatStore } from '#lib/stores/index.ts';
+import { chatStore, serverActivityStore } from '#lib/stores/index.ts';
 import type {
 	ApiProcessingState,
 	LiveGenerationStats,
@@ -99,6 +99,11 @@ export function useProcessingState(): UseProcessingStateReturn {
 	}
 
 	function getProcessingMessage(): string {
+		// fork: the request waits for somebody else's
+		const waitingText = serverActivityStore.waitingText;
+
+		if (waitingText && processingState?.status !== 'generating') return waitingText;
+
 		if (!processingState) {
 			return 'Processing...';
 		}

@@ -252,6 +252,13 @@ export { default as ChatFormHat } from './ChatForm/ChatFormHat/ChatFormHat.svelt
  */
 export { default as ChatFormHydra } from './ChatForm/ChatFormHydra/ChatFormHydra.svelte';
 
+/**
+ * Says that somebody else uses the server. Renders a chip below the chat form with their name,
+ * and nothing while the server is idle or works for this chat only; clicking it lists every open
+ * request.
+ */
+export { default as ChatFormServerActivity } from './ChatForm/ChatFormServerActivity/ChatFormServerActivity.svelte';
+
 /** The tools panel the + menu's Tools row opens under the chat form, as wide as it. */
 export { default as ChatFormToolsPopover } from './ChatForm/ChatFormTools/ChatFormToolsPopover.svelte';
 

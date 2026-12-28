@@ -11,7 +11,12 @@
 	import { COLLAPSIBLE_TRANSITION_MS } from '#lib/constants/index.ts';
 	import { getChatMessageEditContext } from '#lib/contexts/index.ts';
 	import { useProcessingState } from '#lib/hooks/use-processing-state.svelte.ts';
-	import { chatStore, conversationsStore, settingsStore } from '#lib/stores/index.ts';
+	import {
+		chatStore,
+		conversationsStore,
+		serverActivityStore,
+		settingsStore
+	} from '#lib/stores/index.ts';
 	import type { DatabaseMessage } from '#lib/types/index.ts';
 	import { compactionTokensBefore, formatNumber } from '#lib/utils/index.ts';
 
@@ -57,7 +62,7 @@
 		// The prompt is through: whatever streams in now is the summary itself.
 		if (hasContent) return `${COMPACTION_RUNNING_LABEL} — ${COMPACTION_GENERATING_LABEL}`;
 
-		const progress = processingState.getPromptProgressText();
+		const progress = processingState.getPromptProgressText() || serverActivityStore.waitingText;
 
 		return progress
 			? `${COMPACTION_RUNNING_LABEL} — ${progress}`

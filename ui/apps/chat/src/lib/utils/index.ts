@@ -220,6 +220,9 @@ export { createBase64DataUrl } from './data-url';
 export { sleep } from './sleep';
 export { appendTaskOutput, emptyTaskLog } from './background-tasks';
 
+// Who uses the server now
+export { activityRequestName, describeActivityRequest, leaseHolderName } from './server-activity';
+
 // Header utilities
 export { parseHeadersToArray, serializeHeaders } from './headers';
 

@@ -15,6 +15,7 @@ import {
 } from '#lib/constants/index.ts';
 import type { SettingsConfigType } from '#lib/types/index.ts';
 import { getAuthHeaders } from '#lib/utils/api-headers.ts';
+import { getClientHeaders } from '#lib/utils/client-headers.ts';
 import { serverUrl } from '#lib/utils/server-config.ts';
 
 /** What a feature asks of the voice wiring, besides the settings. */
@@ -96,7 +97,7 @@ export class VoiceService {
 
 		return {
 			context: {
-				getHeaders: () => getAuthHeaders(),
+				getHeaders: () => ({ ...getAuthHeaders(), ...getClientHeaders() }),
 				resolveUrl: (path) => serverUrl(path.replace(VOICE_RELATIVE_PATH_PATTERN, ''))
 			},
 			realtime: !hasAuth

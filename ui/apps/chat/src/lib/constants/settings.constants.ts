@@ -117,6 +117,14 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 				type: SettingsFieldType.INPUT
 			},
 			{
+				defaultValue: '',
+				help: 'Shown to everyone who shares this server while it works for you, so they know who they wait for. Left empty, they see the kind of device.',
+				key: SETTINGS_KEYS.CLIENT_NAME,
+				label: 'Name of this device',
+				placeholder: 'e.g. Kitchen tablet',
+				type: SettingsFieldType.INPUT
+			},
+			{
 				defaultValue: false,
 				help: 'Let the model call tools in chats: your MCP servers, and the tools that run in the browser (current time, JavaScript sandbox, search chats).',
 				key: SETTINGS_KEYS.ENABLE_MCP,

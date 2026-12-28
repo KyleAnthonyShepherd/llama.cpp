@@ -23,6 +23,7 @@
 		ChatFormInputFileInputInvisible,
 		ChatFormPermissionMode,
 		ChatFormPickers,
+		ChatFormServerActivity,
 		ChatFormSystemMessageAttachment,
 		ChatFormSystemMessageChip,
 		ChatFormToolsPopover,
@@ -76,6 +77,7 @@
 		deviceStore,
 		hydraStore,
 		modelsStore,
+		serverActivityStore,
 		serverStore,
 		settingsStore,
 		toolsStore,
@@ -265,9 +267,13 @@
 				backgroundTasksStore.available &&
 				backgroundTasksStore.tasks.length > 0)
 	);
-	// the hydra chip opens its head count and tail boxes in this row: it grows with them
+	// the hydra chip opens its head count and tail boxes in this row: it grows with them. The card
+	// must not rest on the busy chip either
 	let rowExpanded = $derived(
-		(!agentRowHidden && rowHasAgentItems) || Boolean(systemMessageChip) || hydraStore.enabled
+		(!agentRowHidden && rowHasAgentItems) ||
+			Boolean(systemMessageChip) ||
+			hydraStore.enabled ||
+			serverActivityStore.chip !== null
 	);
 	// how far the card rests below its place in plain chat: down into the agent row's room, to a
 	// small gap above the row's bottom, so the page's layout (and the messages) never change
@@ -1322,6 +1328,9 @@
 				<ChatFormHat {disabled} />
 
 				<ChatFormHydra {disabled} />
+
+				<!-- fork: who else uses the server -->
+				<ChatFormServerActivity />
 
 				{#if showBackgroundTasks}
 					<!-- the shell tool's tasks running in the background, an agent control like the rest -->

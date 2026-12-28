@@ -10,6 +10,7 @@ export const SETTINGS_KEYS = {
 	AGENTIC_MAX_TURNS: 'agenticMaxTurns',
 	API_KEY: 'apiKey',
 	BACKEND_SAMPLING: 'backend_sampling',
+	CLIENT_NAME: 'clientName',
 	COMPACTION_PRESERVED_STEPS: 'compactionPreservedSteps',
 	COMPACTION_PROMPT: 'compactionPrompt',
 	CONVERSATION_TABS: 'conversationTabs',

@@ -21,6 +21,7 @@
 		SETTINGS_ADVANCED_SWITCH_FIELDS,
 		SETTINGS_API_KEY_FIELDS,
 		SETTINGS_CHAT_SECTIONS,
+		SETTINGS_CLIENT_NAME_FIELDS,
 		SETTINGS_ESSENTIAL_FIELDS,
 		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
@@ -454,6 +455,12 @@
 						onConfigChange={handleConfigChange}
 					/>
 				{/if}
+
+				<SettingsChatFields
+					fields={SETTINGS_CLIENT_NAME_FIELDS}
+					{localConfig}
+					onConfigChange={handleConfigChange}
+				/>
 
 				{@render essentials(textFields)}
 

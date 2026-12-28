@@ -93,7 +93,7 @@ describe('VoiceService.serverContext', () => {
 		const { context, realtime } = VoiceService.serverContext();
 
 		expect(realtime).toBe(true);
-		expect(context.getHeaders?.()).toEqual({});
+		expect(context.getHeaders?.()).toEqual({ 'X-Client-Id': expect.any(String) });
 		expect(context.resolveUrl('./v1/realtime')).toMatch(/\/v1\/realtime$/);
 	});
 
@@ -103,7 +103,10 @@ describe('VoiceService.serverContext', () => {
 		const { context, realtime } = VoiceService.serverContext();
 
 		expect(realtime).toBe(false);
-		expect(context.getHeaders?.()).toEqual({ Authorization: 'Bearer secret' });
+		expect(context.getHeaders?.()).toEqual({
+			Authorization: 'Bearer secret',
+			'X-Client-Id': expect.any(String)
+		});
 	});
 });
 

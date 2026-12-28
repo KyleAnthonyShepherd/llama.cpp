@@ -56,6 +56,9 @@ export { modelsDiscoverStore } from './models-discover/index.svelte';
 // SERVER
 export { serverStore } from './llama-server.svelte';
 
+// SERVER ACTIVITY (who else uses the server now)
+export { serverActivityStore } from './server-activity.svelte';
+
 // UI / LAYOUT
 export { uiStore } from './ui.svelte';
 

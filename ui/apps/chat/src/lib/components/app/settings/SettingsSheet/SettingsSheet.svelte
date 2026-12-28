@@ -29,6 +29,7 @@
 		POSITIVE_INTEGER_FIELDS,
 		SETTINGS_API_KEY_FIELDS,
 		SETTINGS_CHAT_SECTIONS,
+		SETTINGS_CLIENT_NAME_FIELDS,
 		SETTINGS_ESSENTIAL_FIELDS,
 		SETTINGS_KEYS,
 		SETTINGS_SEARCH_TEXT,
@@ -413,6 +414,12 @@
 			onConfigChange={commit}
 		/>
 	{/if}
+
+	<SettingsChatFieldsInset
+		fields={SETTINGS_CLIENT_NAME_FIELDS}
+		localConfig={config}
+		onConfigChange={commit}
+	/>
 
 	{#if textFields.length > 0}
 		<SettingsChatFieldsInset

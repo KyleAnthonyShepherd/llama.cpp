@@ -53,6 +53,7 @@ import type {
 import { isAbortError } from '#lib/utils/abort.ts';
 import { ApiError } from '#lib/utils/api-fetch.ts';
 import { getAuthHeaders, getJsonHeaders } from '#lib/utils/api-headers.ts';
+import { getClientHeaders } from '#lib/utils/client-headers.ts';
 import { formatAttachmentText } from '#lib/utils/formatters.ts';
 import {
 	audioContentPart,
@@ -1079,7 +1080,7 @@ export class ChatService {
 		try {
 			const response = await fetch(serverUrl(API_CHAT.COMPLETIONS), {
 				body: JSON.stringify(requestBody),
-				headers: getJsonHeaders(),
+				headers: { ...getJsonHeaders(), ...getClientHeaders() },
 				method: 'POST',
 				signal
 			});
@@ -1332,7 +1333,7 @@ export class ChatService {
 
 		const response = await fetch(API_CHAT.COMPLETIONS, {
 			body: JSON.stringify(body),
-			headers: { ...getJsonHeaders() },
+			headers: { ...getJsonHeaders(), ...getClientHeaders() },
 			method: 'POST',
 			signal
 		});
@@ -1661,7 +1662,7 @@ export class ChatService {
 		}
 
 		try {
-			const headers: Record<string, string> = { ...getJsonHeaders() };
+			const headers: Record<string, string> = { ...getJsonHeaders(), ...getClientHeaders() };
 
 			if (twoPhasePrefill) {
 				if (prefillReasoning) onReasoningChunk?.(prefillReasoning);

@@ -73,13 +73,14 @@ const HIDDEN_REGISTRY_SLUGS: readonly string[] = [SETTINGS_SECTION_SLUGS.SAMPLIN
 /**
  * Settings the advanced settings do not show, not even under Other. The voice ones are in the
  * menu beside the chat form's microphone, auto-compact is in the context panel, the input's are
- * kept for the agent app, and the models manager is off for now.
+ * kept for the agent app, and the models manager is off for now. General lists the device's name.
  */
 const HIDDEN_KEYS: readonly string[] = [
 	...(MODELS_MANAGER_ENABLED ? [] : [SETTINGS_KEYS.SHOW_MODELS_MANAGER]),
 	...(AGENT_ENABLED ? [] : [SETTINGS_KEYS.ENABLE_MCP]),
 	SETTINGS_KEYS.AGENTIC_AUTO_COMPACT,
 	SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT,
+	SETTINGS_KEYS.CLIENT_NAME,
 	SETTINGS_KEYS.DISABLE_REASONING_PARSING,
 	SETTINGS_KEYS.EXCLUDE_REASONING_FROM_CONTEXT,
 	SETTINGS_KEYS.LIVE_MARKDOWN_PREVIEW,
@@ -209,6 +210,11 @@ export const SETTINGS_API_KEY_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECT
 	(section) => section.fields ?? []
 ).filter((field) => field.key === SETTINGS_KEYS.API_KEY);
 
+/** fork: the name of this device, which General lists above the system message. */
+export const SETTINGS_CLIENT_NAME_FIELDS: SettingsFieldConfig[] = SETTINGS_CHAT_SECTIONS.flatMap(
+	(section) => section.fields ?? []
+).filter((field) => field.key === SETTINGS_KEYS.CLIENT_NAME);
+
 /**
  * The advanced settings' sections with their fields: the agent's only on a server that offers its
  * tools. A section or group left with no field is dropped, but for a section with its own page; a
@@ -325,7 +331,10 @@ export interface SettingsSearchScope {
 export function settingsSearchSections(scope: SettingsSearchScope): SettingsAdvancedSection[] {
 	const { ADVANCED, DISPLAY, SYSTEM_MESSAGE } = SETTINGS_GENERAL_GROUP_TITLES;
 	const isText = (field: SettingsFieldConfig) => field.type === SettingsFieldType.TEXTAREA;
-	const display = SETTINGS_ESSENTIAL_FIELDS.filter((field) => !isText(field));
+	const display = [
+		...SETTINGS_ESSENTIAL_FIELDS.filter((field) => !isText(field)),
+		...SETTINGS_CLIENT_NAME_FIELDS
+	];
 	const generalGroups: SettingsFieldGroup[] = [
 		{
 			fields: scope.apiKeyRequired ? [...display, ...SETTINGS_API_KEY_FIELDS] : display,

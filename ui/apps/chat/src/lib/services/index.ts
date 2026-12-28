@@ -336,3 +336,6 @@ export { SettingsService } from './settings.service';
  * @see voice.service.ts
  */
 export { VoiceService } from './voice.service';
+
+/** **ServerActivityService** - who uses the server now (`GET /activity`, a route of this fork) */
+export { ServerActivityService } from './server-activity.service';

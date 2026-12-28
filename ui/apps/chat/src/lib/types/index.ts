@@ -201,6 +201,14 @@ export type {
 	HatWear
 } from './hats';
 
+// Server activity types
+export type {
+	ServerActivity,
+	ServerActivityLease,
+	ServerActivityRequest,
+	ServerActivityState
+} from './server-activity';
+
 // Navigation types
 export type { DesktopIconStripItem, MenuAction } from './navigation';
 

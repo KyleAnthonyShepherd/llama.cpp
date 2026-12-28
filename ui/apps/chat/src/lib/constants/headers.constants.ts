@@ -7,6 +7,12 @@ export const HEADERS = {
 	/** Content-Type HTTP header name */
 	CONTENT_TYPE: 'Content-Type',
 
+	/** fork: a random id of this browser, so the server can tell it which requests are its own */
+	X_CLIENT_ID_HEADER: 'X-Client-Id',
+
+	/** fork: who sends the request, percent-encoded, for the list of who uses the server */
+	X_CLIENT_NAME_HEADER: 'X-Client-Name',
+
 	/** Header carrying the stream-session identity (conversation id, optionally with a model suffix) */
 	X_CONVERSATION_ID_HEADER: 'X-Conversation-Id',
 
