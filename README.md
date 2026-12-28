@@ -99,7 +99,10 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 | What | Flags | Notes |
 |---|---|---|
 | pause, resume and interject a running reply; lend the server's VRAM to another program for a while (grant, renew, release, expiry) and take it back, the model's fixed weights too if asked | `POST /v1/chat/completions/control`, `GET`/`POST /gpu/lease`, `--gpu-lease-weights` | the CUDA pool can report, reserve and trim its memory. `PLAN-gpu-lease.md` |
+| who uses the server now, and who waits; the web UI shows it as a chip and in the reply that waits | `GET /activity`, request header `X-Client-Name` | works while the main loop is held up, never shows prompts. `PLAN-busy-indicator.md` |
 | free VRAM read from NVML, and a learned "keep free" amount after the Windows driver first refuses an allocation | | WDDM refuses allocations with ~350 MiB still free |
+
+**Writing a program that calls this server?** Send the header `X-Client-Name: <short name>` with every request that uses the model, so the others who share the server see who keeps it busy. Rules and an example are in [AGENTS.md](AGENTS.md#this-fork-programs-that-call-the-server-must-say-their-name), the endpoint in [tools/server/README.md](tools/server/README.md#get-activity-who-uses-the-server-now).
 
 ### Models this fork adds or extends
 
@@ -115,6 +118,7 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 - office files (docx, pptx, ...) attached through a server tool, missing-font warning, download of the saved file
 - hats: a chat can wear a saved prompt cache (system prompt, tools and documents) restored from the RAM slot store
 - hydra: start a hydra request and read its heads as a group
+- busy chip: who else uses the server, and what a waiting reply waits for; Settings has a name for this device
 - loop guard: holds the split reply and the system note as separate messages, also inside agentic tool loops, and shows the reflection
 
 ### Other

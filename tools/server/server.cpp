@@ -274,6 +274,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
+    ctx_http.get ("/activity",                 ex_wrapper(routes.get_activity)); // fork
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();
@@ -674,6 +675,15 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         routes.post_gpu_lease_renew = no_lease;
         routes.delete_gpu_lease     = no_lease;
     }
+
+    // fork: the requests run in the model instances, the router has no list of its own
+    routes.get_activity = [](const server_http_req &) {
+        auto res = std::make_unique<server_http_res>();
+        json error_data = format_error_response("the router has no activity list, ask the model instance", ERROR_TYPE_NOT_SUPPORTED);
+        res->status = json_value(error_data, "code", 501);
+        res->data   = safe_json_to_str({{ "error", error_data }});
+        return res;
+    };
 
     // custom routes for router
     routes.get_props                   = models_routes->get_router_props;

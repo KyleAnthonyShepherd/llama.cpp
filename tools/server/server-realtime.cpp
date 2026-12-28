@@ -997,6 +997,7 @@ struct realtime_conversation {
         }
 
         server_response_reader rd(deps.queue_tasks, deps.queue_results, 1);
+        rd.activity = deps.activity;
         {
             server_task task(SERVER_TASK_TYPE_REALTIME);
             task.id                       = rd.get_new_id();

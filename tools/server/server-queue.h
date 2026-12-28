@@ -1,5 +1,6 @@
 #pragma once
 
+#include "server-activity.h"
 #include "server-task.h"
 
 #include <condition_variable>
@@ -222,6 +223,8 @@ struct server_response_reader {
     size_t received_count = 0;
     bool cancelled = false;
     int polling_interval_seconds;
+
+    server_activity_entry_ptr activity; // fork: given to the tasks when they are posted
 
     // tracking generation state and partial tool calls
     // only used by streaming completions

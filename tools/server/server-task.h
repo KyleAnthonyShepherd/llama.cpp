@@ -195,8 +195,13 @@ struct server_guard_segment {
     std::string generation_prompt; // of the reply opened after the note
 };
 
+struct server_activity_entry; // fork: server-activity.h
+
 struct server_task {
     int id = -1; // to be filled by server_queue
+
+    // fork: the request in the list of GET /activity, set by server_response_reader
+    std::shared_ptr<server_activity_entry> activity;
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)

@@ -8,6 +8,28 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds the user's
 
 ---
 
+## This fork: programs that call the server must say their name
+
+Read this when you write or change a program that uses this fork's `llama-server`, in this repository or in any other. The server usually has one slot, shared by a family and several automatic programs. It shows everyone who is using it, so each program must say who it is.
+
+Send the header `X-Client-Name` with **every request that uses the model** (chat, completions, responses, messages, embeddings, rerank, speech, transcriptions). `GET /activity` and the web UI then show that name; there is nothing to register and nothing to post to `/activity`.
+
+```python
+headers = {
+    "Authorization": f"Bearer {key}",             # when the server has an API key
+    "X-Client-Name": quote("Test pit scribe"),    # urllib.parse.quote; at most 64 characters
+}
+# OpenAI SDK: OpenAI(base_url=..., api_key=..., default_headers={"X-Client-Name": "Test%20pit%20scribe"})
+```
+
+- Use a short name that a family member understands: the job, not the script ("Morning brief", not "morning.py"). A program with several jobs sends one name per job.
+- The name is public to everyone with the API key. Put no private content in it: no prompt text, no file names.
+- For `POST /gpu/lease`, the `holder` field is the name.
+- Without the header the server shows a guess such as "Python program".
+- A background program can ask `GET /activity` first and wait while `busy` is true. The fields are in [tools/server/README.md](tools/server/README.md#get-activity-who-uses-the-server-now).
+
+---
+
 ## Rules
 
 The following rules exist to reduce spam on the upstream llama.cpp repository.

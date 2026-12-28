@@ -10,6 +10,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_hydra(const server_h
     auto & rd = res->rd;
 
     res->set_req(&req);
+    res->track_activity(ctx_server.activity, req, "hydra");
 
     const auto completion_id = gen_chatcmplid();
 

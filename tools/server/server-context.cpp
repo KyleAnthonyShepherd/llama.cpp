@@ -1290,6 +1290,8 @@ public:
     server_queue    queue_tasks;
     server_response queue_results;
 
+    server_activity activity; // fork: GET /activity
+
     // note: chat_params must not be refreshed upon existing sleeping state
     server_chat_params chat_params;
 
@@ -1466,6 +1468,7 @@ private:
             if (gpu_lease.active()) {
                 SRV_WRN("gpu lease %s of '%s' ends, the model is unloaded\n", gpu_lease.id.c_str(), gpu_lease.holder.c_str());
                 gpu_lease = {};
+                activity.set_lease({});
             }
             destroy();
         } else {
@@ -2056,6 +2059,7 @@ private:
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
                 }
+                activity_task_done(slot); // fork
             };
 
             slot.callback_on_guard_abort = [this](server_slot & slot) {
@@ -3204,6 +3208,8 @@ private:
     }
 
 #include "server-context-control.inc" // fork: pause, resume, interject and the GPU lease
+
+#include "server-context-activity.inc" // fork: who uses the server, for GET /activity
 
     void send_embedding(const server_slot & slot, const common_batch & batch) {
         auto res = std::make_unique<server_task_result_embd>();
@@ -4481,6 +4487,7 @@ private:
 #endif
 
         gpu_lease_check_expiry();
+        activity_publish(); // fork
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop. So has a paused slot
@@ -6731,6 +6738,7 @@ server_context_meta server_context::get_meta() const {
 struct server_res_generator : server_res_spipe {
     server_response_reader rd;
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
+    server_activity_guard activity; // fork: this request in the list of GET /activity
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
         // fast path in case sleeping is disabled
@@ -6744,6 +6752,10 @@ struct server_res_generator : server_res_spipe {
         if (queue_awake) {
             queue_awake->release_inflight();
         }
+    }
+    // fork: call it before the tasks are posted
+    void track_activity(server_activity & list, const server_http_req & req, const char * kind) {
+        rd.activity = activity.open(list, req.headers, kind);
     }
     void ok(const json & response_data) {
         status = 200;
@@ -6782,6 +6794,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     auto & params = this->params;
 
     res->set_req(&req); // will also set spipe if needed
+    res->track_activity(ctx_server.activity, req,
+        type == SERVER_TASK_TYPE_INFILL ? "infill" :
+        res_type == TASK_RESPONSE_TYPE_OAI_ASR ? "transcription" :
+        res_type == TASK_RESPONSE_TYPE_NONE || res_type == TASK_RESPONSE_TYPE_OAI_CMPL ? "completion" : "chat"); // fork
 
     if (!ctx_server.has_cap_chat()) {
         res->error(format_error_response("this server does not support chat/completions", ERROR_TYPE_NOT_SUPPORTED));
@@ -7618,6 +7634,13 @@ void server_routes::init_routes() {
         return res;
     };
 
+    // fork: who uses the server. It posts no task: it answers while the main loop is held up, and while sleeping
+    this->get_activity = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        res->ok(ctx_server.activity.to_json(req.headers, params.n_parallel));
+        return res;
+    };
+
     // GPU lease, see PLAN-gpu-lease.md section 2.2. The work is a task on the main loop
     auto run_gpu_lease = [this](const server_http_req & req, std::unique_ptr<server_res_generator> res, server_task::gpu_lease_req && op) {
         auto & rd = res->rd;
@@ -7757,6 +7780,7 @@ void server_routes::init_routes() {
     this->ws_realtime = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
         // make sure sleep state is handled by create_response()
         auto res = create_response();
+        res->track_activity(ctx_server.activity, req, "voice"); // fork
 
         auto send_event = [&conn](json ev) {
             ev["event_id"] = "event_" + random_string();
@@ -7778,7 +7802,7 @@ void server_routes::init_routes() {
         // live transcription: Voxtral Realtime (no chat), or an "asr" model in a session opened with ?intent=transcription
         const bool live_asr = !ctx_server.asr_prompt.empty() && req.get_param("intent") == "transcription";
         if (ctx_server.mtmd_cap.audio_duplex || (ctx_server.mtmd_cap.audio_stream && ctx_server.mtmd_cap.chat && !live_asr)) {
-            server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab}, conn);
+            server_realtime_conversation({queue_tasks, queue_results, *meta, params, ctx_server.mctx, ctx_server.mtmd_cap, ctx_server.vocab, res->rd.activity}, conn);
             return;
         }
 
@@ -8126,6 +8150,7 @@ void server_routes::init_routes() {
 
     this->post_systemone = [this](const server_http_req & req) {
         auto res = create_response();
+        res->track_activity(ctx_server.activity, req, "decision"); // fork
         const auto & decision = ctx_server.decision;
         if (decision.type == COMMON_DECISION_TYPE_NONE) {
             res->error(format_error_response("This model is not a decision model", ERROR_TYPE_NOT_SUPPORTED));
@@ -8480,6 +8505,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_drop(const ser
 
 std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(const server_http_req & req, task_response_type res_type) {
     auto res = create_response();
+    res->track_activity(ctx_server.activity, req, "embedding"); // fork
     if (!params.embedding) {
         res->error(format_error_response("This server does not support embeddings. Start it with `--embeddings`", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -8605,6 +8631,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
 
 std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const server_http_req & req) {
     auto res = create_response();
+    res->track_activity(ctx_server.activity, req, "rerank"); // fork
     if (!params.embedding || params.pooling_type != LLAMA_POOLING_TYPE_RANK) {
         res->error(format_error_response("This server does not support reranking. Start it with `--reranking`", ERROR_TYPE_NOT_SUPPORTED));
         return res;
@@ -8754,6 +8781,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
 std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const server_http_req & req, json body) {
     auto res = create_response();
     res->set_req(&req); // will also set spipe if needed
+    res->track_activity(ctx_server.activity, req, "speech"); // fork
 
     if (!ctx_server.has_cap_tts()) {
         res->error(format_error_response("this server does not support audio generation", ERROR_TYPE_NOT_SUPPORTED));

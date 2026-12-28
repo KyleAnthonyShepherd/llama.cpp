@@ -533,6 +533,10 @@ void server_response_reader::post_task(server_task && task, bool front) {
     GGML_ASSERT(!task.is_parent() && "not supported, use post_tasks() instead");
     task.index = 0;
     id_tasks.insert(task.id);
+    if (activity) { // fork: GET /activity
+        activity->n_tasks = 1;
+        task.activity = activity;
+    }
     states.push_back(task_result_state());
     queue_results.add_waiting_task_id(task.id);
     queue_tasks.post(std::move(task), front);
@@ -543,7 +547,11 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
     id_tasks = server_task::get_list_id(tasks);
     states.reserve(tasks.size());
     size_t index = 0;
+    if (activity) { // fork: GET /activity
+        activity->n_tasks = (int32_t) id_tasks.size();
+    }
     for (auto & task : tasks) {
+        task.activity = activity;
         // a hydra root comes after its heads, so the heads are choices 0..N-1
         if (!task.hydra) {
             task.index = index++;
@@ -552,6 +560,7 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
         // for child tasks
         for (auto & child_task : task.child_tasks) {
             child_task.index = index++;
+            child_task.activity = activity;
             states.push_back(task_result_state(child_task.chat_session ? *child_task.chat_session : session));
         }
         if (task.hydra) {

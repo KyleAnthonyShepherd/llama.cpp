@@ -1287,6 +1287,61 @@ If query param `?fail_on_no_slot=1` is set, this endpoint will respond with stat
 
 </details>
 
+### GET `/activity`: Who uses the server now
+
+Only in this fork. Lists the open requests that use the model, the oldest first, and the program that holds a GPU lease. Unlike `/slots` it also has the requests that wait for a slot, it answers while the main loop is held up, and it does not wake a sleeping server.
+
+Clients name themselves with request headers, on the requests that use the model:
+
+- `X-Client-Name`: a short name for people, e.g. `Test pit scribe`. Percent-encode it if it is not plain ASCII. At most 64 characters are kept. Without it the server makes a label from the `User-Agent`, e.g. `iPhone browser` or `Python program`. The name is a label and no proof of who sends it.
+- `X-Client-Id`: optional, a random id. Send the same id with `GET /activity`, and `mine` tells which requests carried it. The server never sends the id out.
+
+**Response format**
+
+```json
+{
+  "busy": true,
+  "slots": 1,
+  "requests": [
+    {
+      "id": 41,
+      "client": "Butler",
+      "mine": false,
+      "kind": "chat",
+      "state": "writing",
+      "age_ms": 42000,
+      "prompt": { "done": 6400, "total": 6400 },
+      "generated": 310,
+      "max": 800
+    },
+    {
+      "id": 42,
+      "client": "iPhone browser",
+      "mine": true,
+      "kind": "chat",
+      "state": "waiting",
+      "age_ms": 9000,
+      "prompt": { "done": 0, "total": 0 },
+      "generated": 0,
+      "max": null,
+      "ahead": 1
+    }
+  ],
+  "lease": null,
+  "last": { "client": "Test pit scribe", "mine": false, "kind": "chat", "ended_ms_ago": 15000 }
+}
+```
+
+- `busy`: there is an open request or a GPU lease.
+- `kind`: `chat`, `completion`, `infill`, `hydra`, `embedding`, `rerank`, `speech`, `transcription`, `voice` or `decision`.
+- `state`: `waiting` (no slot yet), `reading` (the prompt), `writing`, `paused`, or `listening` (a realtime session that waits for audio).
+- `ahead`: only while `waiting`, how many earlier requests are still open. A request for a certain slot can go first.
+- `max`: the token limit, `null` for none or not known yet.
+- `lease`: `null`, or `holder`, `held_ms` and `expires_in_ms` of the GPU lease.
+- `last`: the last request that ended, `null` if there was none.
+
+The answer never has prompts, replies or conversation ids. A router has no list of its own and answers 501.
+
 ### GET `/metrics`: Prometheus compatible metrics exporter
 
 This endpoint is only accessible if `--metrics` is set.

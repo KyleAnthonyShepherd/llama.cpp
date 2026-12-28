@@ -28,6 +28,7 @@ struct server_realtime_deps {
     mtmd_context *                 mctx;
     const mtmd_helper_cap &        cap;
     const llama_vocab *            vocab;
+    server_activity_entry_ptr      activity; // fork: GET /activity
 };
 
 // a realtime conversation over websocket, for models that answer after the audio (e.g. LFM3-Audio):
