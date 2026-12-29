@@ -53,7 +53,22 @@ Experiments measured and dropped (reports kept): L3 prefetch of the next layer's
 | SWA cache sized for the current ubatch and for the sequences that hold state | | `PLAN-inkling2-mini.md` 13, 17 |
 | CPU flash attention decode for quantized KV, grouped by query head, AVX-512 VNNI for q8_0 | | |
 | RAM slot store: named slot states in RAM, next to the disk ones | `--slot-ram-limit N`, `/slots` with `"store": "ram"` | used by the web UI's hats |
+| a slot restore from disk grows the KV cache to the size of the saved state first | `/slots` with `"action": "restore"` | with `--ctx-max` the cache shrinks between requests, and a saved state larger than it failed to load |
 | prompt cache matches by text where the tokens differ | | a model can sample an unusual token split of a text (`.` + `\n\n` for `.\n\n`); the next request tokenizes it the usual way and missed the cache from there. Upstream issue [#11970](https://github.com/ggml-org/llama.cpp/issues/11970) |
+
+### When VRAM runs short
+
+On a 6 GB card the hot store fills what is free, so every other allocation can meet a full card. Linux refuses it, Windows refuses or pages. These give VRAM back and go on, where the server failed the request or aborted before. They have no flag of their own; the ones that give back hot slots need the hot store (`-ehs`).
+
+| What | Notes |
+|---|---|
+| the large ubatch's compute buffers are freed when the ubatch shrinks, so the hot store grows back after a prompt | with `-ubg` |
+| the CUDA scratch pool is mapped between steps, with 64 MiB kept free before a prompt batch; hot slots pay for it. Only when the MTP draft has no room for its scratch at all does the target give up its large ubatch | giving it up for spare room halved the target's ubatch for the rest of a long prompt |
+| the MTP draft reserves its buffers for image rows too, and a graph that still does not fit frees VRAM and is built again | Qwen3.5, Qwen3.5 MoE and Qwen4. It was "failed to process mtmd chunk" after an image encode. Tested on the laptop, not yet on the home server |
+| KV caches that a growth moved to host memory come back when a generation starts, before the hot store takes the VRAM | with less VRAM simulated on the laptop, Qwen4 35B at 24k cells: 13 -> 23 tokens/s. A cache that does not fit whole stays in host memory |
+| a CUDA graph whose executable does not fit runs node by node, one hot slot is given back and the graphs are tried again; the device launcher turns itself off after an out of memory | |
+
+Env switches that force these paths for a test: `GGML_CUDA_GRAPH_FAKE_OOM=N`, `GGML_CUDA_GRAPH_FAKE_OOM_ONE=N`, `LLAMA_DEBUG_GRAPH_FAKE_OOM=N`, `LLAMA_DEBUG_VRAM_HOG_MIB=N`.
 
 ### Speculative decoding
 
@@ -98,9 +113,22 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 
 | What | Flags | Notes |
 |---|---|---|
-| pause, resume and interject a running reply; lend the server's VRAM to another program for a while (grant, renew, release, expiry) and take it back, the model's fixed weights too if asked | `POST /v1/chat/completions/control`, `GET`/`POST /gpu/lease`, `--gpu-lease-weights` | the CUDA pool can report, reserve and trim its memory. `PLAN-gpu-lease.md` |
+| pause, resume and interject a running reply; lend the server's VRAM to another program for a while (grant, renew, release, expiry) and take it back, the model's fixed weights too if asked (see below) | `POST /v1/chat/completions/control`, `GET`/`POST /gpu/lease`, `POST`/`DELETE /gpu/lease/<id>`, `--gpu-lease-weights` | the CUDA pool can report, reserve and trim its memory. `PLAN-gpu-lease.md` |
 | who uses the server now, and who waits; the web UI shows it as a chip and in the reply that waits | `GET /activity`, request header `X-Client-Name` | works while the main loop is held up, never shows prompts. `PLAN-busy-indicator.md` |
 | free VRAM read from NVML, and a learned "keep free" amount after the Windows driver first refuses an allocation | | WDDM refuses allocations with ~350 MiB still free |
+
+**Lending the weights too.** A normal lease moves out the large compute buffers, the hot store and the KV cache. The rest of the model's weights stay on the card unless both sides opt in: start the server with `--gpu-lease-weights`, and put `"weights": true` in the request:
+
+```sh
+curl http://localhost:8080/gpu/lease -d '{"bytes": 4000000000, "ttl_ms": 60000, "holder": "Painter", "weights": true}'
+curl -X DELETE http://localhost:8080/gpu/lease/<id>   # the "lease" value of the answer
+```
+
+- The weights go last, only when the rest did not free `bytes`. They wait in host memory, which needs that much free RAM, and come back to the same addresses at the release.
+- Qwen4-35B-A3B on the 6 GB laptop: 4.3 GB freed instead of 1.9 GB, up to 1 s to lend and 0.9 s to take back. Not tried on the home server.
+- The answer has `"partial": true` when less than `bytes` came free; the holder decides if that is enough.
+- `ttl_ms` is 10 s by default and 10 min at most; `POST /gpu/lease/<id>` renews it. No reply is written while the lease lasts.
+- **The holder must free its VRAM before the lease ends.** With weights lent, the server waits about two minutes for the memory and then aborts, because it can do nothing without them.
 
 **Writing a program that calls this server?** Send the header `X-Client-Name: <short name>` with every request that uses the model, so the others who share the server see who keeps it busy. Rules and an example are in [AGENTS.md](AGENTS.md#this-fork-programs-that-call-the-server-must-say-their-name), the endpoint in [tools/server/README.md](tools/server/README.md#get-activity-who-uses-the-server-now).
 
@@ -119,12 +147,17 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 - hats: a chat can wear a saved prompt cache (system prompt, tools and documents) restored from the RAM slot store
 - hydra: start a hydra request and read its heads as a group
 - a tool loop goes on while the page is away (a locked phone, a closed tab): the server does the next steps, the page collects them when it is back. Only tools that run without asking; an approval waits for the user. `PLAN-work-while-locked.md`
+- a reply is not lost when a phone locks or the page is reloaded: the server goes on writing it and keeps it for 12 h (in RAM, until a restart), and the page finds it again by request id (`X-Stream-Request-Id`)
+- any file type can be attached, up to 72 MB: text under 1 MB goes into the message, the rest is saved by a server tool whose name ends in `_put_file` and the model gets the path. Without such a tool only the usual types work
+- a tool call with cut-off arguments goes back to the model with its error, so it can call again
 - busy chip: who else uses the server, and what a waiting reply waits for; Settings has a name for this device
 - loop guard: holds the split reply and the system note as separate messages, also inside agentic tool loops, and shows the reflection
 
 ### Other
 
 - `GGML_CUDA_NO_MMA` builds for Turing cards without the MMA paths (the home server's 1660 Ti)
+- large messages to stdio MCP servers go out at full speed on Windows (a 32 MB upload took about 90 s)
+- Ctrl+C ends the server cleanly, also with requests open
 - Windows shared builds export all llama symbols
 - `examples/rs-rollback`: recurrent-state rollback checks for hybrid models
 
@@ -132,6 +165,7 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 
 - Builds here use `build-cuda` (MSVC, CUDA, sm_86 on the laptop, `-DGGML_NATIVE=OFF` with AVX2 / FMA / F16C / AVX-512 / AVX-512 VNNI / VBMI on: MSVC's native detection does not turn VNNI on). The home server builds for sm_75 with `GGML_CUDA_NO_MMA`.
 - The web UI is built from source with `-DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF` and Node 22.13+ on `PATH`. Upstream's lock file is written by npm 11 (Node 24); with Node 22's npm 10, set `npm_config_legacy_peer_deps=true` or `npm ci` refuses it. Without npm, CMake downloads upstream's prebuilt UI (pinned to the release of the last sync) and the fork's UI changes are missing.
+- `ninja-build.bat [target]` is a quicker CUDA build for tests on the laptop: it compiles several CUDA files at once, into `build-ninja`. It has no web UI and no tests.
 - Before an upstream sync, and before adding fork code to a file upstream owns, read `FORK-SYNC.md`: where the merge work comes from and how to keep it small.
 - For agents: read `AGENTS.md` first (ASCII only, short plain comments, no commits or pushes without Kyle's OK for each one). Work in a git worktree, not in `I:\Kyle_Shepherd\opt-llama` (Kyle's server runs from its `build-cuda`). Tools and benchmark scripts live in `I:\Kyle_Shepherd\toolbag`, not in this repo. On the shared laptop, hold `toolbag/bench/inkling2/with_gpu_lock.sh` for every build and GPU run, and A/B in one process (`ab_inproc.sh`): per-process runs swing too much under the power limit.
 
