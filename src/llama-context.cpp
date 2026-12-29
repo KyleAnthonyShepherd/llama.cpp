@@ -2514,7 +2514,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        if ((graph_fake_oom(ubatch.n_tokens) || !ggml_backend_sched_alloc_graph(sched.get(), gf)) && !alloc_graph_retry(res, gparams, gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
             if (moe_cache) {
@@ -3892,7 +3892,11 @@ ggml_cgraph * llama_context::graph_reserve(
     // DFlash2 runs its lm head and selector on every row of a token batch, and a token batch holds only the draft
     // blocks (n_outputs rows); a larger batch only injects target features. Reserve each at its real size.
     const bool dflash_rows = model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0;
-    if (!dflash_rows || n_tokens <= n_outputs) {
+    // An MTP draft reads the rows of an image from the batch instead of the token embeddings, and that graph is planned a
+    // few MiB larger. Without it the buffers are reallocated at the first image, which fails on a full card
+    const bool mtp_media = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_tokens > n_seqs &&
+        (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP);
+    if (!mtp_media && (!dflash_rows || n_tokens <= n_outputs)) {
         return graph_reserve_impl(n_tokens, n_seqs, n_outputs, mctx, split_only, sizes, false);
     }
 
@@ -3905,7 +3909,7 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     // the token graph goes last, so the reserve result keeps its logits
-    ggml_cgraph * gf = graph_reserve_impl(n_outputs, n_seqs, n_outputs, mctx, split_only, sizes, false);
+    ggml_cgraph * gf = graph_reserve_impl(mtp_media ? n_tokens : n_outputs, n_seqs, n_outputs, mctx, split_only, sizes, false);
     if (gf && sizes) {
         for (size_t i = 0; i < sizes_inject.size(); i++) {
             sizes[i] = std::max(sizes[i], sizes_inject[i]);

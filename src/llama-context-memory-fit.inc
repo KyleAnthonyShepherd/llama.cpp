@@ -913,6 +913,64 @@ void llama_context::graph_oom_relief() {
     procs.relieved();
 }
 
+// Give VRAM back for a graph that did not fit, more with each attempt: slots of the hot store first, then the large
+// ubatch's buffers of the target, which a draft that runs after it does not need. The target takes both back on its
+// next large batch or refit. false when there is nothing left to give
+bool llama_context::free_vram_for_graph(int attempt) {
+    llama_context * store_ctx = expert_hotstore || weight_tier ? this : nullptr;
+    if (!store_ctx && ctx_sibling && (ctx_sibling->expert_hotstore || ctx_sibling->weight_tier)) {
+        store_ctx = ctx_sibling;
+    }
+
+    synchronize();
+    if (ctx_sibling) {
+        ctx_sibling->synchronize();
+    }
+
+    if (store_ctx && store_ctx->drop_expert_hotstore_slots(1 << std::min(attempt, 4))) {
+        // the other context's reserved graph points into the store that was just re-slotted
+        if (store_ctx != this) {
+            store_ctx->reserve_worst_case_graph();
+        }
+        return true;
+    }
+
+    return ctx_sibling && ctx_sibling->release_ubatch();
+}
+
+// LLAMA_DEBUG_GRAPH_FAKE_OOM=N: the first N prompt graphs of a draft context lose their buffers as after a real failure
+bool llama_context::graph_fake_oom(uint32_t n_tokens) {
+    static std::atomic<int> left{getenv("LLAMA_DEBUG_GRAPH_FAKE_OOM") ? atoi(getenv("LLAMA_DEBUG_GRAPH_FAKE_OOM")) : 0};
+    if (left.load() <= 0 || !ctx_sibling || n_tokens <= 32 || left.fetch_sub(1) <= 0) {
+        return false;
+    }
+    LLAMA_LOG_WARN("%s: LLAMA_DEBUG_GRAPH_FAKE_OOM: failing a graph of %u tokens\n", __func__, n_tokens);
+    synchronize();
+    ggml_backend_sched_release_buffers(sched.get());
+    return true;
+}
+
+// The buffers are reserved for the worst case, but a graph can still be planned a little larger. The allocator then
+// frees them and asks for more, which fails on a full card, and a failed decode here fails the whole request
+bool llama_context::alloc_graph_retry(llm_graph_result * res, const llm_graph_params & gparams, ggml_cgraph *& gf) {
+    for (int i = 0; free_vram_for_graph(i); ++i) {
+        res->reset();
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        gf = model.build_graph(gparams);
+        if (!gf) {
+            return false;
+        }
+        if (ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_WARN("%s: a graph of %u tokens did not fit in VRAM, made room for it in %d steps\n", __func__, gparams.ubatch.n_tokens, i + 1);
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static bool llama_backend_pool_reserve(ggml_backend_t backend, size_t size) {
     typedef bool (*pool_reserve_t)(ggml_backend_t backend, size_t size);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
@@ -1022,6 +1080,15 @@ void llama_context::ensure_scratch(uint32_t n_tokens) {
 
     if (store_ctx != this && store_ctx->expert_hotstore->hot_s != hot_s_before) {
         store_ctx->reserve_worst_case_graph();
+    }
+
+    // the store is empty: a draft runs after its target, whose large ubatch buffers are idle until its next large batch
+    if ((!ok || vram_free() < free_min) && store_ctx != this && store_ctx->release_ubatch()) {
+        LLAMA_LOG_WARN("%s: short of VRAM with %d hot slots left, released the large ubatch of the target, %.1f MiB free\n", __func__,
+                store_ctx->expert_hotstore->hot_s, vram_free()/1024.0/1024.0);
+        ggml_backend_set_vram_strict(true);
+        ok = llama_backend_pool_reserve(gpu, scratch_need);
+        ggml_backend_set_vram_strict(false);
     }
     if (!ok) {
         LLAMA_LOG_WARN("%s: no room for %.1f MiB of scratch at n_ubatch = %u\n", __func__, scratch_need/1024.0/1024.0, cparams.n_ubatch);

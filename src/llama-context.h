@@ -126,6 +126,11 @@ struct llama_context {
     // a CUDA graph found no VRAM for its executable: give back one hot slot, so the graphs are made again
     void graph_oom_relief();
 
+    // a graph larger than the reserved one found no VRAM for its compute buffers: make room, build it again and allocate it
+    bool alloc_graph_retry(llm_graph_result * res, const llm_graph_params & gparams, ggml_cgraph *& gf);
+    bool free_vram_for_graph(int attempt);
+    bool graph_fake_oom(uint32_t n_tokens);
+
     // size the compute buffers for n_ubatch_new; a growth takes VRAM from the expert hot store first, a shrink
     // gives it back unless refit is false. false when the buffers stay at the old size
     bool set_n_ubatch(uint32_t n_ubatch_new, bool refit = true);
