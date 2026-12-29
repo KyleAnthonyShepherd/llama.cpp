@@ -222,6 +222,10 @@ bool llama_memory_hybrid::spill_layers() {
     return mem_attn->spill_layers();
 }
 
+size_t llama_memory_hybrid::spilled_bytes(size_t budget) const {
+    return mem_attn->spilled_bytes(budget);
+}
+
 bool llama_memory_hybrid::unspill_layers(bool force) {
     return mem_attn->unspill_layers(force);
 }

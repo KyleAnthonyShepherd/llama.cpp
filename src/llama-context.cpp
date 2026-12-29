@@ -883,6 +883,11 @@ llama_context::llama_context(
         }
     }
 
+    // fork: a draft first runs when the prompt has filled the card, too late for the backend's own small allocations
+    if (ctx_sibling && cparams.n_ubatch_gen > 0 && !model.no_alloc()) {
+        backend_prewarm();
+    }
+
     // registered last, so that a constructor that throws leaves no dangling child in the parent
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
@@ -3030,6 +3035,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         } else if (n_tokens_all <= cparams.n_ubatch_gen && n_outputs_all == n_tokens_all && cparams.n_ubatch != cparams.n_ubatch_gen) {
             n_ubatch_failed = 0;
             set_n_ubatch(cparams.n_ubatch_gen);
+        }
+        // fork: the small ubatch came back without a refit, see lend_ubatch()
+        if (n_tokens_all <= cparams.n_ubatch_gen && n_outputs_all == n_tokens_all) {
+            if (ubatch_lent) {
+                ubatch_lent     = false;
+                n_ubatch_failed = 0;
+                kv_back_before_slots();
+                refit_expert_hotstore(true);
+            }
+            kv_back_before_slots();
         }
     }
     ensure_scratch(n_tokens_all); // fork

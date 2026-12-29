@@ -82,6 +82,7 @@ public:
 
     bool spill_layers()    override;
     bool unspill_layers(bool force) override;
+    size_t spilled_bytes(size_t budget) const override;
 
     // the recurrent child holds the per-sequence state
     uint32_t seq_cells() const override;

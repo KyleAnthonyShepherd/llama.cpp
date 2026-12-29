@@ -217,7 +217,10 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
         // bias to the smallest growth seen: a one-off prefill jump can need many times what a
         // mid-generation step does, and reserving for that would park slots that never come back.
         // Under-reserving only costs a re-plant, which the retry above already handles.
-        const size_t need = kv_need + compute_need;
+        // The jump to a long prompt says little about the next growth, which is one turn: count that much of it
+        const uint32_t n_grow = n_ctx_new - n_ctx_old;
+        const uint32_t n_turn = 4096;
+        const size_t   need   = (size_t) ((double) (kv_need + compute_need) * std::min(n_grow, n_turn) / n_grow);
 
         ctx_grow_need = ctx_grow_need > 0 ? std::min(ctx_grow_need, need) : need;
     }
@@ -935,7 +938,7 @@ bool llama_context::free_vram_for_graph(int attempt) {
         return true;
     }
 
-    return ctx_sibling && ctx_sibling->release_ubatch();
+    return ctx_sibling && ctx_sibling->lend_ubatch();
 }
 
 // LLAMA_DEBUG_GRAPH_FAKE_OOM=N: the first N prompt graphs of a draft context lose their buffers as after a real failure
@@ -976,6 +979,12 @@ static bool llama_backend_pool_reserve(ggml_backend_t backend, size_t size) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
     auto fn = reg ? (pool_reserve_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pool_reserve") : nullptr;
     return fn ? fn(backend, size) : true;
+}
+
+void llama_context::backend_prewarm() {
+    if (ggml_backend_t gpu = backend_gpu()) {
+        llama_backend_pool_reserve(gpu, 0);
+    }
 }
 
 size_t llama_context::compute_bytes_at(uint32_t n_ubatch_new, size_t * scratch) {
@@ -1082,8 +1091,10 @@ void llama_context::ensure_scratch(uint32_t n_tokens) {
         store_ctx->reserve_worst_case_graph();
     }
 
-    // the store is empty: a draft runs after its target, whose large ubatch buffers are idle until its next large batch
-    if ((!ok || vram_free() < free_min) && store_ctx != this && store_ctx->release_ubatch()) {
+    // the store is empty: a draft runs after its target, whose large ubatch buffers are idle until its next large batch.
+    // Only for scratch that the step cannot do without, not for free_min: the target may not get that ubatch back, and
+    // half the ubatch is twice the expert uploads for the rest of the prompt
+    if (!ok && store_ctx != this && store_ctx->lend_ubatch()) {
         LLAMA_LOG_WARN("%s: short of VRAM with %d hot slots left, released the large ubatch of the target, %.1f MiB free\n", __func__,
                 store_ctx->expert_hotstore->hot_s, vram_free()/1024.0/1024.0);
         ggml_backend_set_vram_strict(true);
@@ -1225,6 +1236,7 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
     const bool owner_large = store_ctx && store_ctx != this && store_ctx->cparams.n_ubatch_gen > 0 &&
         store_ctx->cparams.n_ubatch != store_ctx->cparams.n_ubatch_gen;
     if (!grow && refit && store_ctx && !owner_large) {
+        store_ctx->kv_back_before_slots();
         store_ctx->refit_expert_hotstore(true);
     }
 
@@ -1244,6 +1256,58 @@ bool llama_context::release_ubatch() {
         return false;
     }
     return set_n_ubatch(cparams.n_ubatch_gen, false);
+}
+
+// As release_ubatch(), but the target keeps in mind which sizes did not fit: it tries again on its next large batch
+bool llama_context::lend_ubatch() {
+    const uint32_t failed = n_ubatch_failed;
+    if (!release_ubatch()) {
+        n_ubatch_failed = failed;
+        return false;
+    }
+    n_ubatch_failed = failed;
+    ubatch_lent     = true;
+    return true;
+}
+
+// A growth on a full card moves KV caches to host memory, and every step then copies them to the device: that costs far
+// more than the hot slots that fit in their place are worth (Qwen4 35B at 24k cells: 13 against 23 tokens/s). So the
+// caches of this context come back when a generation starts, before the store takes the VRAM, and slots make room for them.
+// Not ahead of a prompt: there the large ubatch has more use for the VRAM
+void llama_context::kv_back_before_slots() {
+    llama_context * store_ctx = expert_hotstore ? this : ctx_sibling;
+    if (!memory || !store_ctx || !store_ctx->expert_hotstore || memory->spilled_bytes(SIZE_MAX) == 0) {
+        return;
+    }
+
+    // asked at every generation step of a draft: only again when there is something new to give
+    const int hot_s_before = store_ctx->expert_hotstore->hot_s;
+    if (kv_back_n_ctx == cparams.n_ctx && kv_back_hot_s == hot_s_before) {
+        return;
+    }
+    kv_back_n_ctx = cparams.n_ctx;
+    kv_back_hot_s = hot_s_before;
+
+    // the placement needs the margin too, and the buffers are padded
+    const size_t keep = model.kv_spill_margin() + 8ull*1024ull*1024ull;
+    const size_t have = vram_free() + hot_s_before*store_ctx->expert_hotstore->bytes_per_slot_total();
+    const size_t need = have > keep ? memory->spilled_bytes(have - keep) : 0;
+    if (need == 0) {
+        return;
+    }
+
+    synchronize();
+    store_ctx->synchronize();
+
+    store_ctx->free_expert_hotstore_bytes(need + keep);
+    const bool back = unspill_kv(true);
+    if (store_ctx != this && store_ctx->expert_hotstore->hot_s != hot_s_before) {
+        store_ctx->reserve_worst_case_graph();
+    }
+
+    LLAMA_LOG_WARN("%s: %.1f MiB of the KV cache %s, hot expert slots %d -> %d, %.1f MiB free\n", __func__,
+            need/1024.0/1024.0, back ? "moved back to the device" : "stay in host memory",
+            hot_s_before, store_ctx->expert_hotstore->hot_s, vram_free()/1024.0/1024.0);
 }
 
 bool llama_context::restore_ubatch() {

@@ -286,6 +286,12 @@ bool llama_memory_hybrid_idx::spill_layers() {
     return attn || idx;
 }
 
+size_t llama_memory_hybrid_idx::spilled_bytes(size_t budget) const {
+    const size_t attn = llama_memory_hybrid::spilled_bytes(budget);
+
+    return attn + (mem_idx ? mem_idx->spilled_bytes(budget - attn) : 0);
+}
+
 bool llama_memory_hybrid_idx::unspill_layers(bool force) {
     const bool attn = llama_memory_hybrid::unspill_layers(force);
     const bool idx  = mem_idx && mem_idx->unspill_layers(force);

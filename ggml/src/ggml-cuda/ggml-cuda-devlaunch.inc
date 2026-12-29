@@ -32,6 +32,11 @@ static void ggml_backend_cuda_pool_stats(ggml_backend_t backend, size_t * mapped
 static bool ggml_backend_cuda_pool_reserve(ggml_backend_t backend, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
+    // size 0, at load: make the cuBLAS handle and its workspace now, a failure inside a step aborts
+    if (size == 0) {
+        cuda_ctx->cublas_handle();
+    }
+
     return cuda_ctx->pool().reserve(size);
 }
 

@@ -131,6 +131,18 @@ struct llama_context {
     bool free_vram_for_graph(int attempt);
     bool graph_fake_oom(uint32_t n_tokens);
 
+    // a target gives the VRAM of its large ubatch to its draft
+    bool lend_ubatch();
+    bool ubatch_lent = false; // the hot store was not refit since, the next generation step does it
+
+    // make the small allocations of the GPU backend that a step cannot fail on
+    void backend_prewarm();
+
+    // move the KV cache back from host memory, hot slots of this context or its target pay for it
+    void kv_back_before_slots();
+    uint32_t kv_back_n_ctx = 0; // what it was last tried with
+    int      kv_back_hot_s = -1;
+
     // size the compute buffers for n_ubatch_new; a growth takes VRAM from the expert hot store first, a shrink
     // gives it back unless refit is false. false when the buffers stay at the old size
     bool set_n_ubatch(uint32_t n_ubatch_new, bool refit = true);

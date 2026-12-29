@@ -245,6 +245,10 @@ bool llama_kv_cache_iswa::spill_layers() {
     return kv_base->spill_layers();
 }
 
+size_t llama_kv_cache_iswa::spilled_bytes(size_t budget) const {
+    return kv_base->spilled_bytes(budget);
+}
+
 bool llama_kv_cache_iswa::unspill_layers(bool force) {
     return kv_base->unspill_layers(force);
 }

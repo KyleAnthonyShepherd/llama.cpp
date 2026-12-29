@@ -165,6 +165,13 @@ struct llama_memory_i {
         return false;
     }
 
+    // bytes of the caches in host memory that spill_layers() or a resize put there and that fit in budget together, so
+    // that unspill_layers() can bring them back. A cache comes back whole or not at all
+    virtual size_t spilled_bytes(size_t budget) const {
+        (void) budget;
+        return 0;
+    }
+
     virtual bool unspill_layers(bool force) {
         GGML_UNUSED(force);
 
