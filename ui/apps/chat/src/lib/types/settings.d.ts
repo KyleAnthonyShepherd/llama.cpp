@@ -12,6 +12,7 @@ import type {
 	StreamConnectionState,
 	SyncableParameterType
 } from '#lib/enums/index.ts';
+import type { ServerRunStep } from '#lib/utils/server-run.ts';
 import type { Component } from 'svelte';
 
 export type SettingsConfigValue = string | number | boolean | undefined;
@@ -167,6 +168,8 @@ export interface SettingsChatServiceOptions {
 	onConnectionState?: (state: StreamConnectionState) => void;
 	/** fork: read the reply of this earlier request from its start instead of sending a new one */
 	rejoinRequestId?: string;
+	/** fork: the request is a step of a run, see server-run.ts */
+	run?: ServerRunStep;
 	/** fork: the request got its id, before it is sent */
 	onRequestId?: (requestId: string) => void;
 	// awaited before the next delta is handled, so a `note` can split the message first

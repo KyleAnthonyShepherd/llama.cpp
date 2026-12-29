@@ -159,4 +159,6 @@ export interface ServerToolInfo {
 export interface ToolExecutionResult {
 	content: string;
 	isError: boolean;
+	/** fork: the model saw the media as they are, see DatabaseMessageExtraImageFile */
+	mediaAsIs?: boolean;
 }

@@ -171,6 +171,8 @@ export interface AgenticFlowOptions {
 	model?: string;
 	temperature?: number;
 	max_tokens?: number;
+	/** fork: the context, in tokens, at which the page compacts; null for never */
+	compactAt?: number | null;
 	[key: string]: unknown;
 }
 
@@ -200,6 +202,8 @@ export interface AgenticFlowParams {
 
 /** fork: a finished turn whose tool calls did not all run before the page went away */
 export interface AgenticResume {
+	/** The request of the turn, see X-Stream-Request-Id. */
+	requestId: string;
 	turn: DatabaseMessage;
 	/** The stored results of the turn, by tool call id. */
 	results: Map<string, DatabaseMessage>;

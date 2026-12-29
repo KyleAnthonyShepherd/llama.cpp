@@ -7233,6 +7233,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
         { "hydra_max_heads",             meta.hydra_max_heads },
+        { "runs",                        true }, // fork: server-run.h
         { "hydra_media_tails",           meta.hydra_media_tails },
     };
 

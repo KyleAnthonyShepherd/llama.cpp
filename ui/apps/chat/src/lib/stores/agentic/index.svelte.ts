@@ -31,7 +31,7 @@ import {
 	IMAGE_MIME_TO_EXTENSION,
 	MCP_ATTACHMENT_NAME_PREFIX
 } from '#lib/constants/index.ts';
-import { ToolPermissionDecision } from '#lib/enums/index.ts';
+import { ServerToolType, ToolPermissionDecision, ToolSource } from '#lib/enums/index.ts';
 import {
 	AttachmentType,
 	HarnessEventType,
@@ -45,7 +45,9 @@ import { ChatService } from '#lib/services/index.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { AgenticGates } from '#lib/stores/agentic/gates.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
+import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
+import { permissionsStore } from '#lib/stores/permissions.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type {
@@ -74,6 +76,14 @@ import { isAbortError, throwIfAborted, timingsTokens } from '#lib/utils/index.ts
 import { toolResultMediaParts } from '#lib/utils/media-content-parts.ts';
 import { updateReplyRun } from '#lib/utils/reply-run.ts';
 import { wasAway } from '#lib/utils/resumable-request.ts';
+import {
+	endServerRun,
+	LostToolCallError,
+	nextStepId,
+	type ServerRun,
+	type ServerRunStep,
+	startServerRun
+} from '#lib/utils/server-run.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
 /** A server error about the context's size, as the harness's overflow error a run recovers from. */
@@ -423,6 +433,7 @@ class AgenticStore {
 		});
 
 		const flowCleanups = this.startFlowHooks(conversationId);
+		const run = this.startRun(conversationId, options, resume);
 
 		try {
 			await this.executeAgenticLoop({
@@ -432,6 +443,7 @@ class AgenticStore {
 				messages: normalizedMessages,
 				options,
 				resume,
+				run,
 				signal,
 				tools
 			});
@@ -445,6 +457,8 @@ class AgenticStore {
 
 			return { error: normalizedError, handled: true };
 		} finally {
+			if (run) endServerRun(conversationId, run);
+
 			this.updateSession(conversationId, {
 				flowRootMessageId: null,
 				isRunning: false,
@@ -463,12 +477,13 @@ class AgenticStore {
 		}
 	}
 
-	private buildAttachmentName(mimeType: string, index: number): string {
+	private buildAttachmentName(mimeType: string, index: number, toolCallId: string): string {
 		const extension = mimeType.startsWith(MimeTypePrefix.AUDIO)
 			? (AUDIO_MIME_TO_EXTENSION[mimeType] ?? DEFAULT_AUDIO_EXTENSION)
 			: (IMAGE_MIME_TO_EXTENSION[mimeType] ?? DEFAULT_IMAGE_EXTENSION);
 
-		return `${MCP_ATTACHMENT_NAME_PREFIX}-${Date.now()}-${index}.${extension}`;
+		// fork: the server makes the same name when it goes on without the page
+		return `${MCP_ATTACHMENT_NAME_PREFIX}-${toolCallId}-${index}.${extension}`;
 	}
 
 	/**
@@ -481,8 +496,9 @@ class AgenticStore {
 		conversationId: string;
 		effectiveModel: string;
 		toolCall: ToolCall;
+		wasSent: boolean;
 	}): Promise<ToolExecutionResult> {
-		const { callbacks, context, conversationId, effectiveModel, toolCall } = params;
+		const { callbacks, context, conversationId, effectiveModel, toolCall, wasSent } = params;
 		const toolName = toolCall.function.name;
 		const source = toolsStore.getToolSource(toolName);
 		const provider = source ? toolsStore.providerFor(source) : undefined;
@@ -500,7 +516,8 @@ class AgenticStore {
 				conversationId,
 				model: effectiveModel,
 				signal: context.signal,
-				update: showsLiveOutput ? (content) => context.update(content) : undefined
+				update: showsLiveOutput ? (content) => context.update(content) : undefined,
+				wasSent
 			}
 		);
 	}
@@ -517,10 +534,20 @@ class AgenticStore {
 		agenticConfig: AgenticConfig;
 		callbacks: AgenticFlowCallbacks;
 		resume?: AgenticResume;
+		run: ServerRun | null;
 		signal?: AbortSignal;
 	}): Promise<void> {
-		const { agenticConfig, callbacks, conversationId, messages, options, resume, signal, tools } =
-			params;
+		const {
+			agenticConfig,
+			callbacks,
+			conversationId,
+			messages,
+			options,
+			resume,
+			run,
+			signal,
+			tools
+		} = params;
 		const {
 			createAssistantMessage,
 			createLoopGuardNote,
@@ -541,11 +568,22 @@ class AgenticStore {
 		// the task's wall time, waits included, is stamped on every timings the run reports
 		const startedAt = this.sessions.get(conversationId)?.startedAt ?? Date.now();
 		const effectiveModel = options.model || modelsStore.models[0]?.model || '';
-		const harness = createHarness(this.inferenceClient(options, conversationId, resume));
+		const nextStep = run
+			? this.stepsOfRun({ agenticConfig, conversationId, effectiveModel, options, run, tools })
+			: undefined;
+		const harness = createHarness(this.inferenceClient(options, conversationId, resume, nextStep));
 		const harnessTools: Tool[] = tools.map((definition) => ({
 			definition,
 			execute: (toolCall, context) =>
-				this.executeTool({ callbacks, context, conversationId, effectiveModel, resume, toolCall })
+				this.executeTool({
+					callbacks,
+					context,
+					conversationId,
+					effectiveModel,
+					isInRun: !!run,
+					resume,
+					toolCall
+				})
 		}));
 		// result messages of streaming tools, created while the tool runs, by tool call id
 		const streamedResults = new SvelteMap<string, { content: string; messageId: string }>();
@@ -813,10 +851,12 @@ class AgenticStore {
 		context: ToolContext;
 		conversationId: string;
 		effectiveModel: string;
+		isInRun: boolean;
 		resume?: AgenticResume;
 		toolCall: ToolCall;
 	}): Promise<ToolResult> {
-		const { callbacks, context, conversationId, effectiveModel, resume, toolCall } = params;
+		const { callbacks, context, conversationId, effectiveModel, isInRun, resume, toolCall } =
+			params;
 		const toolName = toolCall.function.name;
 		const stored = resume?.results.get(toolCall.id);
 
@@ -825,7 +865,9 @@ class AgenticStore {
 			return this.toToolResult(stored.content, stored.extra ?? [], effectiveModel);
 		}
 
-		if (resume?.interrupted.has(toolCall.id)) {
+		const wasSent = !!resume?.interrupted.has(toolCall.id);
+
+		if (wasSent && !(isInRun && this.isRunByServer(toolName))) {
 			return {
 				...(await this.toToolResult(withLostResult(stored?.content), [], effectiveModel)),
 				isError: true
@@ -834,13 +876,15 @@ class AgenticStore {
 
 		const serverLabel = toolsStore.getToolServerLabel(toolName);
 		// Ask for permission before executing the tool
-		const permission = await this.gates.requestPermission(
-			conversationId,
-			toolName,
-			serverLabel,
-			toolCall.id,
-			context.signal
-		);
+		const permission = wasSent
+			? ToolPermissionDecision.ONCE
+			: await this.gates.requestPermission(
+					conversationId,
+					toolName,
+					serverLabel,
+					toolCall.id,
+					context.signal
+				);
 
 		// Yield to allow Svelte to flush the UI update (hide permission dialog)
 		await new Promise((r) => setTimeout(r, 0));
@@ -866,7 +910,8 @@ class AgenticStore {
 							context,
 							conversationId,
 							effectiveModel,
-							toolCall
+							toolCall,
+							wasSent
 						});
 		} catch (error) {
 			if (isAbortError(error)) throw error;
@@ -874,8 +919,8 @@ class AgenticStore {
 			execution = {
 				content:
 					// fork: a locked phone drops the call, not the tool: the server may well have run it
-					error instanceof TypeError && wasAway()
-						? withLostResult()
+					error instanceof LostToolCallError || (error instanceof TypeError && wasAway())
+						? withLostResult(stored?.content)
 						: `Error: ${error instanceof Error ? error.message : String(error)}`,
 				isError: true
 			};
@@ -884,7 +929,11 @@ class AgenticStore {
 		}
 
 		const durationMs = performance.now() - toolStartTime;
-		const { attachments, cleanedResult } = this.extractBase64Attachments(execution.content);
+		const { attachments, cleanedResult } = this.extractBase64Attachments(
+			execution.content,
+			toolCall.id,
+			execution.mediaAsIs
+		);
 
 		return {
 			...(await this.toToolResult(cleanedResult, attachments, effectiveModel)),
@@ -893,7 +942,11 @@ class AgenticStore {
 		};
 	}
 
-	private extractBase64Attachments(result: string): {
+	private extractBase64Attachments(
+		result: string,
+		toolCallId: string,
+		asIs?: boolean
+	): {
 		cleanedResult: string;
 		attachments: DatabaseMessageExtra[];
 	} {
@@ -922,10 +975,15 @@ class AgenticStore {
 			}
 
 			attachmentIndex += 1;
-			const name = this.buildAttachmentName(mimeType, attachmentIndex);
+			const name = this.buildAttachmentName(mimeType, attachmentIndex, toolCallId);
 
 			if (mimeType.startsWith(MimeTypePrefix.IMAGE)) {
-				attachments.push({ base64Url: trimmedLine, name, type: AttachmentType.IMAGE });
+				attachments.push({
+					base64Url: trimmedLine,
+					name,
+					type: AttachmentType.IMAGE,
+					...(asIs && { asIs })
+				});
 
 				return `[Attachment saved: ${name}]`;
 			}
@@ -955,7 +1013,8 @@ class AgenticStore {
 	private inferenceClient(
 		options: AgenticFlowOptions,
 		conversationId: string,
-		resume?: AgenticResume
+		resume?: AgenticResume,
+		nextStep?: () => ServerRunStep
 	): InferenceClient {
 		// fork: both stand in for the run's first request only
 		let storedTurn = resume?.turn;
@@ -1039,6 +1098,7 @@ class AgenticStore {
 							}
 						},
 						rejoinRequestId: rejoined,
+						run: nextStep?.(),
 						stream: true,
 						tools
 					},
@@ -1055,6 +1115,18 @@ class AgenticStore {
 				return events;
 			}
 		};
+	}
+
+	/** fork: whether llama-server runs the tool, its own or one of its MCP servers' */
+	private isRunByServer(toolName: string): boolean {
+		return toolsStore.getToolSource(toolName) === ToolSource.SERVER || this.isServerMcp(toolName);
+	}
+
+	private isServerMcp(toolName: string): boolean {
+		return (
+			toolsStore.getToolSource(toolName) === ToolSource.MCP &&
+			toolsStore.serverToolsOfType(ServerToolType.MCP).some(({ tool }) => tool === toolName)
+		);
 	}
 
 	/**
@@ -1075,6 +1147,69 @@ class AgenticStore {
 		}
 
 		return cleanups;
+	}
+
+	/** fork: a run of the server for this flow, null when the server has none */
+	private startRun(
+		conversationId: string,
+		options: AgenticFlowOptions,
+		resume?: AgenticResume
+	): ServerRun | null {
+		// a continued message is only the end of one, the server could not put it together
+		if (!serverStore.isModelMode || !serverStore.props?.runs || options.continueFinalMessage) {
+			return null;
+		}
+
+		const rejoined = options.rejoinRequestId as string | undefined;
+
+		return startServerRun(conversationId, rejoined ?? resume?.requestId, !!rejoined);
+	}
+
+	/** fork: names each request of the flow, and tells the server how to go on after it */
+	private stepsOfRun(params: {
+		agenticConfig: AgenticConfig;
+		conversationId: string;
+		effectiveModel: string;
+		options: AgenticFlowOptions;
+		run: ServerRun;
+		tools: OpenAIToolDefinition[];
+	}): () => ServerRunStep {
+		const { agenticConfig, conversationId, effectiveModel, options, run, tools } = params;
+
+		let turns = 0;
+
+		return () => {
+			turns++;
+
+			const active = conversationsStore.activeConversation;
+			const conversation =
+				active?.id === conversationId
+					? active
+					: conversationsStore.conversations.find((c) => c.id === conversationId);
+			const mode = conversationsStore.preferences.permissionMode(conversation ?? null);
+			// asked again each time: the user may allow a tool on the way
+			const allowed = tools
+				.map((tool) => tool.function.name)
+				.filter((name) =>
+					permissionsStore.runsWithoutAsking(toolsStore.getPermissionKey(name), mode)
+				);
+
+			return {
+				requestId: nextStepId(run),
+				spec: {
+					audio: modelsStore.props.modelSupportsAudio(effectiveModel),
+					auto_mcp_tools: allowed.filter((name) => this.isServerMcp(name)),
+					auto_tools: allowed.filter(
+						(name) => toolsStore.getToolSource(name) === ToolSource.SERVER
+					),
+					compact_at: options.compactAt ?? -1,
+					cwd: conversation?.cwd ?? undefined,
+					keep_reasoning: !options.excludeReasoningFromContext,
+					steps_left: Math.max(0, Math.min(agenticConfig.maxTurns, 1000) - turns),
+					vision: modelsStore.props.modelSupportsVision(effectiveModel)
+				}
+			};
+		};
 	}
 
 	/**

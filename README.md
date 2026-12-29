@@ -118,6 +118,7 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 - office files (docx, pptx, ...) attached through a server tool, missing-font warning, download of the saved file
 - hats: a chat can wear a saved prompt cache (system prompt, tools and documents) restored from the RAM slot store
 - hydra: start a hydra request and read its heads as a group
+- a tool loop goes on while the page is away (a locked phone, a closed tab): the server does the next steps, the page collects them when it is back. Only tools that run without asking; an approval waits for the user. `PLAN-work-while-locked.md`
 - busy chip: who else uses the server, and what a waiting reply waits for; Settings has a name for this device
 - loop guard: holds the split reply and the system note as separate messages, also inside agentic tool loops, and shows the reflection
 

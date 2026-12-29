@@ -426,14 +426,14 @@ export class ChatService {
 		model?: string | null
 	): Promise<Response | 'none'> {
 		const id = streamIdentity(conversationId, model);
-		const sessions = await ChatService.lookupStreamSessions([id]);
+		const sessions = await ChatService.lookupStreamSessions([id], requestId);
 
 		if (!sessions.some((s) => s.conversation_id === id && s.request_id === requestId)) {
 			return 'none';
 		}
 
 		const response = await fetchHeadersWithin(
-			ChatService.buildStreamUrl(id, 0),
+			ChatService.buildStreamUrl(id, 0, requestId),
 			STREAM_RESUME_TIMEOUT_MS
 		);
 
@@ -959,7 +959,7 @@ export class ChatService {
 			await waitUntilReachable();
 
 			try {
-				const sessions = await ChatService.lookupStreamSessions([id]);
+				const sessions = await ChatService.lookupStreamSessions([id], requestId);
 
 				return sessions.some((s) => s.conversation_id === id && s.request_id === requestId);
 			} catch (error) {
@@ -976,10 +976,14 @@ export class ChatService {
 	/**
 	 * Look up server-side stream sessions for the given conversation ids. Ids carry the frozen
 	 * conv::model identity when a model was bound at POST time.
+	 * @param requestId - fork: only the session of this request, also an earlier step of a run
 	 */
-	static async lookupStreamSessions(conversationIds: string[]): Promise<ApiStreamSession[]> {
+	static async lookupStreamSessions(
+		conversationIds: string[],
+		requestId?: string
+	): Promise<ApiStreamSession[]> {
 		const resp = await fetch(serverUrl(API_STREAM.LOOKUP), {
-			body: JSON.stringify({ conversation_ids: conversationIds }),
+			body: JSON.stringify({ conversation_ids: conversationIds, request_id: requestId }),
 			headers: getJsonHeaders(),
 			method: 'POST'
 		});
@@ -1143,7 +1147,8 @@ export class ChatService {
 		const state = ChatService.getStreamState(conversationId);
 		const from = state?.bytesReceived ?? 0;
 		const id = streamIdentity(conversationId, model);
-		const url = ChatService.buildStreamUrl(id, from);
+		// fork: the server may be at a later step of the run by now
+		const url = ChatService.buildStreamUrl(id, from, state?.requestId);
 
 		return await fetchHeadersWithin(url, STREAM_RESUME_TIMEOUT_MS, signal);
 	}
@@ -1707,7 +1712,10 @@ export class ChatService {
 			let requestId = '';
 
 			if (stream && conversationId) {
-				requestId = options.rejoinRequestId ?? uuid();
+				requestId = options.rejoinRequestId ?? options.run?.requestId ?? uuid();
+
+				if (options.run) requestBody.run = options.run.spec;
+
 				headers[HEADERS.X_CONVERSATION_ID_HEADER] = streamIdentity(conversationId, options.model);
 				headers[HEADERS.X_STREAM_REQUEST_ID_HEADER] = requestId;
 
@@ -1884,11 +1892,14 @@ export class ChatService {
 
 	// build the replay route url for a stream identity, from is the resume byte offset, omitted
 	// for the cancel route
-	private static buildStreamUrl(streamId: string, from?: number): string {
+	private static buildStreamUrl(streamId: string, from?: number, requestId?: string): string {
 		const query = `${STREAM_QUERY_PARAMS.CONV_ID}=${encodeURIComponent(streamId)}`;
 		const offset = from === undefined ? '' : `&${STREAM_QUERY_PARAMS.FROM}=${from}`;
+		const request = requestId
+			? `&${STREAM_QUERY_PARAMS.REQUEST_ID}=${encodeURIComponent(requestId)}`
+			: '';
 
-		return `${serverUrl(API_STREAM.BASE)}?${query}${offset}`;
+		return `${serverUrl(API_STREAM.BASE)}?${query}${offset}${request}`;
 	}
 
 	/**

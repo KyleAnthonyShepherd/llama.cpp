@@ -4,6 +4,7 @@
 #include "server-models.h"
 #include "server-service.h"
 #include "server-cors-proxy.h"
+#include "server-run.h"
 #include "server-stream.h"
 #include "server-tools.h"
 
@@ -299,7 +300,8 @@ static bool server_setup_features(
         const common_params & params,
         server_mcp & mcp_mgr,
         server_tools & tools,
-        server_role_type role_type) {
+        server_role_type role_type,
+        server_runs * runs = nullptr) { // fork: server-run.h
     // return 403 for disabled features
     server_http_context::handler_t res_403 = [](const server_http_req &) {
         auto res = std::make_unique<server_http_res>();
@@ -373,7 +375,7 @@ static bool server_setup_features(
             return false;
         }
         ctx_http.get ("/tools",           ex_wrapper(tools.handle_get));
-        ctx_http.post("/tools",           ex_wrapper(tools.handle_post));
+        ctx_http.post("/tools",           runs ? runs->wrap_tools(ex_wrapper(tools.handle_post)) : ex_wrapper(tools.handle_post)); // fork: runs
         ctx_http.get ("/tools/tasks/events", ex_wrapper(tools.handle_tasks_events));
         ctx_http.get ("/tools/tasks/output", ex_wrapper(tools.handle_tasks_output));
         ctx_http.post("/tools/tasks",        ex_wrapper(tools.handle_tasks_create));
@@ -832,6 +834,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     server_context ctx_server;
     server_routes  routes(params, ctx_server);
     server_tools   tools;
+    server_runs    runs; // fork: its destructor waits for the runs, which use all of the above
 
     server_http_context ctx_http;
     if (!ctx_http.init(params)) {
@@ -839,24 +842,28 @@ static int server_run_instance(common_params & params, server_role & role, commo
         return 1;
     }
 
+    // fork: goes on with a tool loop while its client is away
+    routes.post_chat_completions = runs.wrap_chat(ex_wrapper(routes.post_chat_completions));
+
     server_register_routes(ctx_http, routes);
     server_register_stream_routes(ctx_http,
-        server_stream_make_get_handler(),
+        runs.wrap_stream_get(server_stream_make_get_handler()),
         server_stream_make_lookup_handler(),
-        server_stream_make_delete_handler());
+        runs.wrap_stream_delete(server_stream_make_delete_handler()));
     if (!managed) {
         ctx_http.get("/models/sse", ex_wrapper(sse.make_handler([&sse_stopping]() {
             return sse_stopping.load(std::memory_order_relaxed);
         })));
     }
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE, &runs)) {
         return 1;
     }
 
     // setup clean up function, to be called before exit
-    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping]() {
+    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping, &runs]() {
         SRV_INF("%s: cleaning up before exit...\n", __func__);
+        runs.stop(); // fork
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
         sse_stopping.store(true); // disconnect the SSE clients
@@ -869,6 +876,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // set before the model loads: a stop request during loading makes start_loop() return at once
     shutdown_handler = [&](int) {
         sse_stopping.store(true);
+        runs.stop(); // fork
         mcp_mgr.shutdown();
         // this will unblock start_loop()
         ctx_server.terminate();

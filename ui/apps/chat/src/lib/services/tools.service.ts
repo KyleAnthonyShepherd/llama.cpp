@@ -8,6 +8,7 @@
 import { API_TOOLS, HEADERS, HOME_TILDE, SEARCH } from '#lib/constants/index.ts';
 import { BuiltInTool, GlobSearchType, ToolResponseField } from '#lib/enums/index.ts';
 import type { GlobEntry, ServerToolInfo, ToolExecutionResult } from '#lib/types/index.ts';
+import { ApiError } from '#lib/utils/api-fetch.ts';
 import { getJsonHeaders } from '#lib/utils/api-headers.ts';
 import { apiFetch, buildCaseInsensitiveGlob, joinPath, lastPathSegment } from '#lib/utils/index.ts';
 import { serverUrl } from '#lib/utils/server-config.ts';
@@ -23,17 +24,19 @@ export class ToolsService {
 	 * @param conversationId - The conversation the call belongs to, sent as the
 	 * X-Conversation-Id header: a command it starts can then move to the
 	 * background as a task of that conversation.
+	 * @param runHeaders - fork: from askTool, name the call within its run
 	 */
 	static async executeTool(
 		toolName: string,
 		params: Record<string, unknown>,
 		signal?: AbortSignal,
 		cwd?: string,
-		conversationId?: string
+		conversationId?: string,
+		runHeaders?: Record<string, string>
 	): Promise<ToolExecutionResult> {
 		const result = await apiFetch<Record<string, unknown>>(API_TOOLS.EXECUTE, {
 			body: JSON.stringify({ params, tool: toolName }),
-			headers: toolHeaders(cwd, conversationId),
+			headers: { ...toolHeaders(cwd, conversationId), ...runHeaders },
 			method: 'POST',
 			signal
 		});
@@ -43,7 +46,11 @@ export class ToolsService {
 		}
 
 		if (ToolResponseField.PLAIN_TEXT in result) {
-			return { content: String(result[ToolResponseField.PLAIN_TEXT]), isError: false };
+			return {
+				content: String(result[ToolResponseField.PLAIN_TEXT]),
+				isError: false,
+				mediaAsIs: result.media_as_is === true
+			};
 		}
 
 		return { content: JSON.stringify(result), isError: false };
@@ -136,9 +143,10 @@ export class ToolsService {
 		params: Record<string, unknown>,
 		signal?: AbortSignal,
 		cwd?: string,
-		conversationId?: string
+		conversationId?: string,
+		runHeaders?: Record<string, string>
 	): AsyncGenerator<ToolStreamEvent> {
-		const headers = { ...getJsonHeaders(), ...toolHeaders(cwd, conversationId) };
+		const headers = { ...getJsonHeaders(), ...toolHeaders(cwd, conversationId), ...runHeaders };
 		const response = await fetch(serverUrl(API_TOOLS.EXECUTE), {
 			body: JSON.stringify({ params, stream: true, tool: toolName }),
 			headers,
@@ -149,7 +157,7 @@ export class ToolsService {
 		if (!response.ok || !response.body) {
 			const detail = await formatNonOkResponse(response);
 
-			throw new Error(detail);
+			throw new ApiError(detail, response.status);
 		}
 
 		const iterator = parseSseJsonStream<ToolServerEvent>(response, signal);

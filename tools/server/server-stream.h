@@ -103,6 +103,13 @@ server_http_context::handler_t server_stream_make_get_handler();
 server_http_context::handler_t server_stream_make_lookup_handler();
 server_http_context::handler_t server_stream_make_delete_handler();
 
+// fork: for the steps of a run, see server-run.h. A request id "<run id>.<step>" names one of them
+bool server_stream_split_request_id(const std::string & request_id, std::string & run_id, int & step);
+stream_session_ptr  server_stream_find(const std::string & conversation_id, const std::string & request_id);
+server_http_res_ptr server_stream_replay(const stream_session_ptr & session, size_t from, const server_http_req & req);
+void server_stream_drop_steps_before(const std::string & conversation_id, const std::string & request_id);
+void server_stream_cancel(const std::string & conversation_id);
+
 // extract the X-Conversation-Id header value (case-insensitive), empty when absent
 std::string server_stream_conv_id_from_headers(const std::map<std::string, std::string> & headers);
 

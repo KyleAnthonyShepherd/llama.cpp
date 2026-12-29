@@ -27,7 +27,9 @@ export async function imageContentPart(
 	maxMegapixels: number
 ): Promise<ImageContentPart> {
 	return {
-		image_url: { url: await capImageDataUrlSize(image.base64Url, maxMegapixels) },
+		image_url: {
+			url: image.asIs ? image.base64Url : await capImageDataUrlSize(image.base64Url, maxMegapixels)
+		},
 		type: ContentPartType.IMAGE_URL
 	};
 }

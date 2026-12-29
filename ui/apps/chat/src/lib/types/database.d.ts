@@ -66,6 +66,11 @@ export interface DatabaseMessageExtraImageFile {
 	size?: number;
 	base64Url: string;
 	savedPath?: string;
+	/**
+	 * fork: the server gave it to the model while the page was away, not shrunk. It has to stay so,
+	 * or the server's cache no longer fits the conversation.
+	 */
+	asIs?: boolean;
 }
 
 /**

@@ -19,11 +19,20 @@ export const HEADERS = {
 	/** Header asking the server to encode a tool's output differently, e.g. read_file returning base64. */
 	X_RESP_TYPE_HEADER: 'x-resp-type',
 
+	/** fork: the tool loop a tool call belongs to, see server-run.ts */
+	X_RUN_ID_HEADER: 'X-Run-Id',
+
 	/** fork: id of one streamed request, so a client that comes back knows its own reply from an older one */
 	X_STREAM_REQUEST_ID_HEADER: 'X-Stream-Request-Id',
 
+	/** fork: the id the model gave the tool call; the server runs one id once */
+	X_TOOL_CALL_ID_HEADER: 'X-Tool-Call-Id',
+
 	/** Header carrying the working directory a tool call runs in; the model cannot override it */
-	X_TOOL_CWD_HEADER: 'x-tool-cwd'
+	X_TOOL_CWD_HEADER: 'x-tool-cwd',
+
+	/** fork: the call was sent before: give its result, but do not run it */
+	X_TOOL_RETRY_HEADER: 'X-Tool-Retry'
 };
 
 /** `X_RESP_TYPE_HEADER` value that makes read_file return raw bytes as base64 instead of text. */

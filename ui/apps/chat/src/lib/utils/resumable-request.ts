@@ -76,10 +76,10 @@ export async function fetchHeadersWithin(
 }
 
 /** Sends the request, but lets go of it when the page comes back from a lock with no answer yet. */
-async function sendOnce(
-	send: (signal?: AbortSignal) => Promise<Response>,
+export async function sendOnce<T>(
+	send: (signal?: AbortSignal) => Promise<T>,
 	signal?: AbortSignal
-): Promise<Response> {
+): Promise<T> {
 	if (typeof document === 'undefined') return send(signal);
 
 	const inner = new AbortController();

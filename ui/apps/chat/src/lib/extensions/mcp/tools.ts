@@ -225,7 +225,8 @@ const toolProvider: ToolProvider = {
 	}),
 	enabled: () => mcpStore.isFeatureEnabled,
 	entries: listTools,
-	async execute(call, { signal }) {
+	async execute(call, context) {
+		const { signal } = context;
 		// a name both offer is the browser server's, its tool is the one listed first, unless
 		// that server is switched off: then the tool the model was given is llama-server's
 		const browserServerId = mcpStore.getToolServer(call.name);
@@ -233,7 +234,7 @@ const toolProvider: ToolProvider = {
 			browserServerId !== undefined && policyEnabledServerIds().includes(browserServerId);
 
 		if (!runsInBrowser && isLlamaServerMcpTool(call.name)) {
-			return executeLlamaServerMcpTool(call.name, call.arguments, signal);
+			return executeLlamaServerMcpTool(call, context);
 		}
 
 		const result = await mcpStore.executeTool(

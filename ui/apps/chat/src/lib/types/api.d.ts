@@ -8,6 +8,7 @@ import type {
 	ServerModelStatus,
 	ServerRole
 } from '#lib/enums/index.ts';
+import type { ServerRunSpec } from '#lib/utils/server-run.ts';
 
 export type AudioInputFormat = FileTypeAudio.WAV | FileTypeAudio.MP3;
 
@@ -309,6 +310,8 @@ export interface ApiLlamaCppServerProps {
 	cors_proxy_enabled?: boolean;
 	/** most heads of a hydra request (one root, N heads), 0 or absent = not available */
 	hydra_max_heads?: number;
+	/** fork: the server goes on with a tool loop while the page is away, see server-run.ts */
+	runs?: boolean;
 }
 
 export interface ApiChatCompletionRequest {
@@ -322,6 +325,8 @@ export interface ApiChatCompletionRequest {
 	stream?: boolean;
 	model?: string;
 	return_progress?: boolean;
+	/** fork: the request is a step of a run, see server-run.ts */
+	run?: ServerRunSpec;
 	sse_ping_interval?: number;
 	tools?: ApiChatCompletionTool[];
 	// Reasoning parameters

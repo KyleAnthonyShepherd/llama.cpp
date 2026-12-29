@@ -795,6 +795,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 				resume = {
 					interrupted: new Set(run.startedTools.filter((id) => !run.doneTools.includes(id))),
+					requestId: run.requestId,
 					results,
 					turn: target
 				};
@@ -1800,6 +1801,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				options: {
 					...this.getApiOptions(),
 					...(effectiveModel ? { model: effectiveModel } : {}),
+					compactAt: this.autoCompactThreshold(effectiveModel),
 					onRequestId,
 					rejoinRequestId: taken.rejoinRequestId
 				},

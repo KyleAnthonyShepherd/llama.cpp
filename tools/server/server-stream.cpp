@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <utility>
 #include <shared_mutex>
@@ -12,7 +13,7 @@
 namespace {
 constexpr int64_t STREAM_SESSION_TTL_SECONDS         = 12 * 60 * 60; // fork: was 300, a locked phone comes back much later
 constexpr size_t  STREAM_SESSIONS_DONE_MAX_BYTES     = 64 * 1024 * 1024; // fork: of all finished sessions, the oldest go first
-constexpr size_t  STREAM_SESSION_MAX_BYTES           = 4 * 1024 * 1024;
+constexpr size_t  STREAM_SESSION_MAX_BYTES           = 16 * 1024 * 1024; // fork: was 4 MiB, about 8k tokens with their timings
 constexpr int64_t STREAM_SESSION_GC_INTERVAL_SECONDS = 60;
 constexpr int64_t STREAM_READ_WAKE_INTERVAL_MS       = 200;
 
@@ -44,6 +45,12 @@ public:
 
     void evict_and_cancel(const std::string & conversation_id);
 
+    // fork: the session of one request, also an earlier step of the run
+    stream_session_ptr find(const std::string & conversation_id, const std::string & request_id);
+
+    // fork: the client has read all steps of the run before this one
+    void drop_steps_before(const std::string & conversation_id, const std::string & request_id);
+
     void start_gc();
     void stop_gc();
 
@@ -52,6 +59,11 @@ private:
 
     mutable std::shared_mutex                           map_mu;
     std::unordered_map<std::string, stream_session_ptr> sessions; // key: conversation_id
+    // fork: earlier steps of the runs in `sessions`, a client that was away reads them one by one. Guarded by map_mu
+    std::map<std::pair<std::string, std::string>, stream_session_ptr> steps; // key: conversation_id, request_id
+
+    // caller holds map_mu
+    void erase_steps(const std::string & conversation_id, const std::function<bool(const std::string &)> & should_erase);
     std::thread                                         gc_thread;
     bool                                                running;
     std::mutex                                          gc_wake_mu;
@@ -203,6 +215,56 @@ stream_session_manager::~stream_session_manager() {
     stop_gc();
 }
 
+bool server_stream_split_request_id(const std::string & request_id, std::string & run_id, int & step) {
+    const size_t pos = request_id.rfind('.');
+    if (pos == std::string::npos || pos == 0 || pos + 1 == request_id.size() || request_id.size() - pos > 7) {
+        return false;
+    }
+    if (!std::all_of(request_id.begin() + pos + 1, request_id.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        return false;
+    }
+    run_id = request_id.substr(0, pos);
+    step   = std::stoi(request_id.substr(pos + 1));
+    return true;
+}
+
+static bool is_same_run(const std::string & request_id_a, const std::string & request_id_b) {
+    std::string run_a;
+    std::string run_b;
+    int step;
+    return server_stream_split_request_id(request_id_a, run_a, step) && server_stream_split_request_id(request_id_b, run_b, step) && run_a == run_b;
+}
+
+void stream_session_manager::erase_steps(const std::string & conversation_id, const std::function<bool(const std::string &)> & should_erase) {
+    for (auto it = steps.lower_bound({conversation_id, ""}); it != steps.end() && it->first.first == conversation_id; ) {
+        it = should_erase(it->first.second) ? steps.erase(it) : std::next(it);
+    }
+}
+
+stream_session_ptr stream_session_manager::find(const std::string & conversation_id, const std::string & request_id) {
+    std::shared_lock<std::shared_mutex> lock(map_mu);
+    auto it = sessions.find(conversation_id);
+    if (it != sessions.end() && it->second->request_id == request_id) {
+        return it->second;
+    }
+    auto it_step = steps.find({conversation_id, request_id});
+    return it_step == steps.end() ? nullptr : it_step->second;
+}
+
+void stream_session_manager::drop_steps_before(const std::string & conversation_id, const std::string & request_id) {
+    std::string run_id;
+    int step = 0;
+    if (!server_stream_split_request_id(request_id, run_id, step)) {
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lock(map_mu);
+    erase_steps(conversation_id, [&](const std::string & other) {
+        std::string other_run;
+        int other_step = 0;
+        return !server_stream_split_request_id(other, other_run, other_step) || other_run != run_id || other_step < step;
+    });
+}
+
 stream_session_ptr stream_session_manager::create_or_replace(const std::string & conversation_id, const std::string & request_id) {
     // evict any previous session on the same conv, this guarantees the invariant
     // "one conv = at most one live session" and propagates cancel to its producer
@@ -215,6 +277,13 @@ stream_session_ptr stream_session_manager::create_or_replace(const std::string &
         if (it != sessions.end()) {
             previous = it->second;
             it->second = fresh;
+            // fork: the next step of a run keeps the steps before it
+            if (is_same_run(previous->request_id, request_id)) {
+                steps[{conversation_id, previous->request_id}] = previous;
+                previous = nullptr;
+            } else {
+                erase_steps(conversation_id, [](const std::string &) { return true; });
+            }
         } else {
             sessions.emplace(conversation_id, fresh);
         }
@@ -264,6 +333,7 @@ void stream_session_manager::evict_and_cancel(const std::string & conversation_i
     stream_session_ptr s;
     {
         std::unique_lock<std::shared_mutex> lock(map_mu);
+        erase_steps(conversation_id, [](const std::string &) { return true; }); // fork
         auto it = sessions.find(conversation_id);
         if (it == sessions.end()) {
             std::string live;
@@ -320,6 +390,7 @@ void stream_session_manager::stop_gc() {
             snapshot.push_back(kv.second);
         }
         sessions.clear();
+        steps.clear(); // fork
     }
     for (auto & s : snapshot) {
         s->cancel();
@@ -359,6 +430,15 @@ void stream_session_manager::gc_loop() {
                     finished.push_back(s);
                 }
             }
+            for (auto it = steps.begin(); it != steps.end(); ) {
+                const int64_t completed = it->second->completed_at();
+                if (completed != 0 && completed <= cutoff) {
+                    it = steps.erase(it);
+                } else {
+                    finished.push_back(it->second);
+                    ++it;
+                }
+            }
             std::sort(finished.begin(), finished.end(), [](const stream_session_ptr & a, const stream_session_ptr & b) {
                 return a->completed_at() > b->completed_at();
             });
@@ -366,7 +446,11 @@ void stream_session_manager::gc_loop() {
             for (const auto & s : finished) {
                 held += s->total_size() - s->dropped_prefix();
                 if (held > STREAM_SESSIONS_DONE_MAX_BYTES) {
-                    sessions.erase(s->conversation_id);
+                    auto it = sessions.find(s->conversation_id);
+                    if (it != sessions.end() && it->second == s) {
+                        sessions.erase(it);
+                    }
+                    steps.erase({s->conversation_id, s->request_id});
                     to_drop.push_back(s);
                 }
             }
@@ -444,6 +528,43 @@ static server_http_res_ptr make_error_response(int status, const std::string & m
     return res;
 }
 
+server_http_res_ptr server_stream_replay(const stream_session_ptr & session, size_t from, const server_http_req & req) {
+    auto res = std::make_unique<server_http_res>();
+    res->status = 200;
+    res->content_type = "text/event-stream";
+    // the next closure reads from the ring buffer at the requested offset, blocks until
+    // bytes arrive or the session finalizes. exit each call after draining the available
+    // chunk so set_chunked_content_provider gets a chance to flush to the socket
+    auto offset_ptr = std::make_shared<size_t>(from);
+    // consumer pipe: read-only, does not finalize the session on destruction
+    auto pipe = stream_pipe_consumer::create(session);
+    res->next = [pipe, offset_ptr, &req](std::string & output) -> bool {
+        bool got_any = false;
+        pipe->read(*offset_ptr,
+            [&](const char * d, size_t n) {
+                output.append(d, n);
+                *offset_ptr += n;
+                got_any = true;
+                return false;
+            },
+            req.should_stop);
+        return got_any;
+    };
+    return res;
+}
+
+stream_session_ptr server_stream_find(const std::string & conversation_id, const std::string & request_id) {
+    return g_stream_sessions.find(conversation_id, request_id);
+}
+
+void server_stream_drop_steps_before(const std::string & conversation_id, const std::string & request_id) {
+    g_stream_sessions.drop_steps_before(conversation_id, request_id);
+}
+
+void server_stream_cancel(const std::string & conversation_id) {
+    g_stream_sessions.evict_and_cancel(conversation_id);
+}
+
 server_http_context::handler_t server_stream_make_get_handler() {
     return [](const server_http_req & req) -> server_http_res_ptr {
         // GET /v1/stream?conv_id=<id>&from=N replays buffered SSE bytes then blocks for live
@@ -452,7 +573,9 @@ server_http_context::handler_t server_stream_make_get_handler() {
         if (conv_id.empty()) {
             return make_error_response(400, "Missing conversation id in path", ERROR_TYPE_INVALID_REQUEST);
         }
-        auto session = g_stream_sessions.get(conv_id);
+        // fork: request_id names one step of a run, a client that was away may be behind the newest one
+        const std::string request_id = req.get_param("request_id");
+        auto session = request_id.empty() ? g_stream_sessions.get(conv_id) : g_stream_sessions.find(conv_id, request_id);
         if (!session) {
             return make_error_response(404, "Stream not found or expired", ERROR_TYPE_NOT_FOUND);
         }
@@ -468,28 +591,7 @@ server_http_context::handler_t server_stream_make_get_handler() {
         if (from < session->dropped_prefix()) {
             return make_error_response(400, "Stream offset lost, please restart", ERROR_TYPE_INVALID_REQUEST);
         }
-        auto res = std::make_unique<server_http_res>();
-        res->status = 200;
-        res->content_type = "text/event-stream";
-        // the next closure reads from the ring buffer at the requested offset, blocks until
-        // bytes arrive or the session finalizes. exit each call after draining the available
-        // chunk so set_chunked_content_provider gets a chance to flush to the socket
-        auto offset_ptr = std::make_shared<size_t>(from);
-        // consumer pipe: read-only, does not finalize the session on destruction
-        auto pipe = stream_pipe_consumer::create(session);
-        res->next = [pipe, offset_ptr, &req](std::string & output) -> bool {
-            bool got_any = false;
-            pipe->read(*offset_ptr,
-                [&](const char * d, size_t n) {
-                    output.append(d, n);
-                    *offset_ptr += n;
-                    got_any = true;
-                    return false;
-                },
-                req.should_stop);
-            return got_any;
-        };
-        return res;
+        return server_stream_replay(session, from, req);
     };
 }
 
@@ -498,8 +600,10 @@ server_http_context::handler_t server_stream_make_lookup_handler() {
         // POST /v1/streams/lookup returns the matching sessions, only for ids the caller already
         // knows. each id matches the exact key and any "<id>::<model>" per model variant
         std::vector<std::string> requested;
+        std::string request_id; // fork: only the session of this request
         try {
             json body = json::parse(req.body);
+            request_id = json_value(body, "request_id", std::string());
             if (body.contains("conversation_ids") && body["conversation_ids"].is_array()) {
                 for (const auto & v : body["conversation_ids"]) {
                     if (v.is_string()) {
@@ -520,7 +624,13 @@ server_http_context::handler_t server_stream_make_lookup_handler() {
         }
 
         std::vector<stream_session_ptr> sessions;
-        if (!requested.empty()) {
+        if (!request_id.empty()) {
+            for (const auto & rid : requested) {
+                if (auto s = g_stream_sessions.find(rid, request_id)) {
+                    sessions.push_back(s);
+                }
+            }
+        } else if (!requested.empty()) {
             auto all = g_stream_sessions.list_all();
             for (const auto & rid : requested) {
                 const std::string with_sep = rid + "::";

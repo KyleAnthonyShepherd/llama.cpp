@@ -8,11 +8,13 @@
  */
 
 import { ServerToolType } from '#lib/enums/index.ts';
+import type { ToolProviderCall, ToolProviderContext } from '#lib/extensions/points/tools.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
 // direct import of the store, not via the barrel, to avoid circular deps
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
 import type { ServerToolInfo, ToolExecutionResult } from '#lib/types/index.ts';
 import { parseToolArguments } from '#lib/utils/incomplete-tool-calls.ts';
+import { askTool } from '#lib/utils/server-run.ts';
 
 /** Prefix of a llama-server MCP server's tool group id, which a configured server's id never has */
 export const LLAMA_SERVER_MCP_GROUP_PREFIX = 'llama-server:';
@@ -77,12 +79,13 @@ export function isLlamaServerMcpTool(name: string): boolean {
 
 /** Run a tool of one of llama-server's MCP servers, on llama-server */
 export async function executeLlamaServerMcpTool(
-	name: string,
-	rawArguments: string,
-	signal?: AbortSignal
+	{ arguments: rawArguments, id, name }: ToolProviderCall,
+	context: ToolProviderContext
 ): Promise<ToolExecutionResult> {
 	// fork: a tool with only optional arguments would run with the wrong ones, so broken ones throw
 	const args = parseToolArguments(rawArguments);
 
-	return ToolsService.executeTool(name, args, signal);
+	return askTool({ ...context, callId: id }, (runHeaders, signal) =>
+		ToolsService.executeTool(name, args, signal, undefined, undefined, runHeaders)
+	);
 }

@@ -11,6 +11,7 @@ import type { ToolProvider, ToolProviderContext } from '#lib/extensions/points/t
 import { ToolsService } from '#lib/services/tools.service.ts';
 import { backgroundTasksStore, toolsStore } from '#lib/stores/index.ts';
 import type { ToolExecutionResult } from '#lib/types/index.ts';
+import { askTool } from '#lib/utils/server-run.ts';
 
 /**
  * A shell command shows its output as it comes, and can move to the background from its row
@@ -20,12 +21,14 @@ async function streamShellCommand(
 	callId: string,
 	args: Record<string, unknown>,
 	{ conversationId, signal }: ToolProviderContext,
-	update: (content: string) => void
+	update: (content: string) => void,
+	runHeaders: Record<string, string>
 ): Promise<ToolExecutionResult> {
 	const cwd = conversationCwd(conversationId);
 
 	let accumulated = '';
 	let isError = false;
+	let isDone = false;
 
 	// the first update creates the result message, so the output shows live
 	update('');
@@ -36,7 +39,8 @@ async function streamShellCommand(
 			args,
 			signal,
 			cwd,
-			conversationId
+			conversationId,
+			runHeaders
 		)) {
 			if (ev.execId !== undefined) backgroundTasksStore.attach(conversationId, callId, ev.execId);
 
@@ -46,6 +50,8 @@ async function streamShellCommand(
 			}
 
 			if (ev.done) {
+				isDone = true;
+
 				if (ev.error) {
 					accumulated = accumulated ? `${accumulated}\nError: ${ev.error}` : `Error: ${ev.error}`;
 					update(accumulated);
@@ -59,6 +65,9 @@ async function streamShellCommand(
 		backgroundTasksStore.forget(callId);
 	}
 
+	// fork: the connection dropped in the middle, the server still has the rest
+	if (!isDone && Object.keys(runHeaders).length > 0) throw new TypeError('the output was cut off');
+
 	return { content: accumulated, isError };
 }
 
@@ -67,18 +76,22 @@ export const llamaServerToolProvider: ToolProvider = {
 
 	async execute(call, context) {
 		const args = parseToolArguments(call.arguments);
+		const { update } = context;
 
-		if (call.name === BuiltInTool.SERVER_EXEC_SHELL_COMMAND && context.update) {
-			return streamShellCommand(call.id, args, context, context.update);
-		}
+		return askTool({ ...context, callId: call.id }, (runHeaders, signal) => {
+			if (call.name === BuiltInTool.SERVER_EXEC_SHELL_COMMAND && update) {
+				return streamShellCommand(call.id, args, { ...context, signal }, update, runHeaders);
+			}
 
-		return ToolsService.executeTool(
-			call.name,
-			args,
-			context.signal,
-			conversationCwd(context.conversationId),
-			context.conversationId
-		);
+			return ToolsService.executeTool(
+				call.name,
+				args,
+				signal,
+				conversationCwd(context.conversationId),
+				context.conversationId,
+				runHeaders
+			);
+		});
 	},
 
 	isConfigured: () => toolsStore.hasServerTools,

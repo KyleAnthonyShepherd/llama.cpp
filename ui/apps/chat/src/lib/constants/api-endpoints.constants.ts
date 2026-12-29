@@ -56,7 +56,9 @@ export const API_STREAM = {
 // query params for the resumable stream routes
 export const STREAM_QUERY_PARAMS = {
 	CONV_ID: 'conv_id',
-	FROM: 'from'
+	FROM: 'from',
+	/** fork: one step of a run, also an earlier one */
+	REQUEST_ID: 'request_id'
 } as const;
 
 /** CORS proxy endpoint path */

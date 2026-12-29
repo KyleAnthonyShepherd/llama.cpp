@@ -44,6 +44,8 @@ export interface ToolProviderContext {
 	 * where the flow shows no output before the call ends.
 	 */
 	update?(content: string): void;
+	/** fork: the call went out before, from a page that is gone: only its result is wanted. */
+	wasSent?: boolean;
 }
 
 /** What the tools panel says about a provider while there is no tool to list. */

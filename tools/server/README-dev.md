@@ -151,8 +151,8 @@ Lifecycle: `server_stream_session_manager_start()` runs in main after common ini
 
 | Constant | Value | Role |
 | --- | --- | --- |
-| `STREAM_SESSION_TTL_SECONDS` | 300 | retention of a completed session before GC |
-| `STREAM_SESSION_MAX_BYTES` | 4 MiB | ring cap per session |
+| `STREAM_SESSION_TTL_SECONDS` | 12 h (fork, was 300 s) | retention of a completed session before GC |
+| `STREAM_SESSION_MAX_BYTES` | 16 MiB (fork, was 4 MiB) | ring cap per session |
 | `STREAM_SESSION_GC_INTERVAL_SECONDS` | 60 | GC tick |
 | `STREAM_READ_WAKE_INTERVAL_MS` | 200 | read_from wake to recheck should_stop |
 | `STREAM_LOOKUP_TIMEOUT_MS` | 250 | router to child loopback budget |
@@ -172,6 +172,23 @@ graph TD
 ```
 
 The diagram shows the buffer touch points. The live wire (chunks streamed to the original client during a normal generation) is the producer's default output, described under "Producer side" above.
+
+### Runs: a tool loop without its client (fork)
+
+The tool loop runs in the client. `server_runs` (`server-run.{h,cpp}`) lets the server go on with it while the client is away, e.g. a phone with its screen off. The client stays in charge: it asks for each step and each tool call by an id, and asking for the same id again never does the work twice.
+
+- A step is a `POST /v1/chat/completions` with `X-Stream-Request-Id: <run id>.<step>`, `X-Conversation-Id`, and a `run` object in the body:
+  - `auto_tools`, `auto_mcp_tools`: names of the tools that may run without the client, llama-server's own and those of its MCP servers
+  - `steps_left`: how many more steps the server may start, `compact_at`: stop at this many tokens in the context (-1 = never)
+  - `cwd`, `vision`, `audio`, `keep_reasoning`: how the client would build the next request
+  - `grace_ms`: how long the server waits for the client, 5000 by default
+- A tool call is a `POST /tools` with `X-Run-Id` and `X-Tool-Call-Id`. It runs to its end when the connection drops. With `X-Tool-Retry: 1` it is never started, the answer is 404 when the server does not know the call.
+- When a step ends with tool calls and the client does not come in time, `work_ahead()` runs them and starts the next step. It stops at a tool that is not in the lists, at the limits, on an error, and after 2 hours without the client.
+- `GET /v1/stream` and `POST /v1/streams/lookup` take a `request_id`, to read an earlier step. `DELETE /v1/stream` ends the run, with a tool that is running. So does any other request of the conversation.
+- `make_next_body()` must build the same messages as the web UI (`stores/agentic`, `chat.service.ts`, `media-content-parts.ts`). A difference is no error, but the next message then reads the prompt again from that place.
+- `"runs": true` in `/props` tells a client that the server has this.
+
+`tests/test-server-run.cpp` tests it with a scripted model and scripted tools.
 
 ### Testing
 
