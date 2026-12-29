@@ -38,7 +38,7 @@ describe('dropIncompleteToolCalls', () => {
 		]);
 	});
 
-	it('keeps the complete calls of a message and drops the results of the cut one', () => {
+	it('keeps the complete calls of a message and sends a cut one that failed without arguments', () => {
 		const result = dropIncompleteToolCalls([
 			{
 				content: '',
@@ -50,8 +50,37 @@ describe('dropIncompleteToolCalls', () => {
 		]);
 
 		expect(result).toEqual([
-			{ content: '', role: MessageRole.ASSISTANT, tool_calls: [call('a', '{"command":"ls"}')] },
-			{ content: 'file.txt', role: MessageRole.TOOL, tool_call_id: 'a' }
+			{
+				content: '',
+				role: MessageRole.ASSISTANT,
+				tool_calls: [call('a', '{"command":"ls"}'), call('b', '{}')]
+			},
+			{ content: 'file.txt', role: MessageRole.TOOL, tool_call_id: 'a' },
+			{ content: 'error', role: MessageRole.TOOL, tool_call_id: 'b' }
+		]);
+	});
+
+	it('sends arguments that are not an object as {} too', () => {
+		const result = dropIncompleteToolCalls([
+			{ content: '', role: MessageRole.ASSISTANT, tool_calls: [call('a', '["ls"]')] },
+			{ content: 'error', role: MessageRole.TOOL, tool_call_id: 'a' }
+		]);
+
+		expect(result[0].tool_calls).toEqual([call('a', '{}')]);
+	});
+
+	it('leaves no message without content when it drops its only call', () => {
+		const result = dropIncompleteToolCalls([
+			{
+				content: undefined as unknown as string,
+				reasoning_content: 'I will look.',
+				role: MessageRole.ASSISTANT,
+				tool_calls: [call('a', CUT)]
+			}
+		]);
+
+		expect(result).toEqual([
+			{ content: '', reasoning_content: 'I will look.', role: MessageRole.ASSISTANT }
 		]);
 	});
 

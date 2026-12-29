@@ -1,8 +1,2 @@
-/** A call's arguments as an object: the model writes them as a JSON string, an empty one for none. */
-export function parseToolArguments(args: string): Record<string, unknown> {
-	const trimmed = args.trim();
-
-	if (trimmed === '') return {};
-
-	return JSON.parse(trimmed) as Record<string, unknown>;
-}
+// fork: moved out, the MCP extension reads arguments the same way
+export { parseToolArguments } from '#lib/utils/incomplete-tool-calls.ts';

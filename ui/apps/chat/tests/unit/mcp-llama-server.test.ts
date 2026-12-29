@@ -170,9 +170,17 @@ describe('llama-server MCP tools with the MCP extension', () => {
 		expect(execute).toHaveBeenCalledWith('imcp_weather_current', { city: 'Kraków' }, undefined);
 		expect(executeOnMcp).not.toHaveBeenCalled();
 
-		await provider().execute({ arguments: 'not json', id: 'call-2', name: 'my_fs_read' }, CONTEXT);
+		await provider().execute({ arguments: '', id: 'call-2', name: 'my_fs_read' }, CONTEXT);
 
 		expect(execute).toHaveBeenLastCalledWith('my_fs_read', {}, undefined);
+
+		for (const broken of ['not json', '{"path":"/a/b', '["a"]']) {
+			await expect(
+				provider().execute({ arguments: broken, id: 'call-3', name: 'my_fs_read' }, CONTEXT)
+			).rejects.toThrow('cut off');
+		}
+
+		expect(execute).toHaveBeenCalledTimes(2);
 	});
 
 	it('make the provider configured without any server of its own', () => {

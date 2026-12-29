@@ -1489,6 +1489,11 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				currentMessageId = msg.id;
 				lastCreatedInFlow = msg.id;
 
+				// fork: a step that fails before its first token must find its own state to clear
+				if (this.chatStreamingStates.has(convId)) {
+					this.setChatStreaming(convId, '', msg.id, effectiveModel);
+				}
+
 				return msg;
 			},
 			createLoopGuardNote: async (content: string) => {
