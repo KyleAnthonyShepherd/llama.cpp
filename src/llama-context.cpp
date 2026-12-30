@@ -3041,9 +3041,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (cparams.n_ubatch_gen > 0) {
         // fork: a generation step goes below n_ubatch_gen, to the size of the step itself, see ubatch_for()
         const bool gen_step = n_tokens_all <= cparams.n_ubatch_gen && n_outputs_all == n_tokens_all;
+        n_steps_ubatch_gen = cparams.n_ubatch == cparams.n_ubatch_gen ? n_steps_ubatch_gen + gen_step : 0;
         if (n_tokens_all > n_grow_min && cparams.n_ubatch != cparams.n_ubatch_max) {
             grow_ubatch(n_tokens_all);
-        } else if (gen_step && (ubatch_prompt || cparams.n_ubatch > cparams.n_ubatch_gen)) {
+        } else if (gen_step && (ubatch_prompt || cparams.n_ubatch > cparams.n_ubatch_gen || n_steps_ubatch_gen == N_STEPS_UBATCH_GEN)) {
             n_ubatch_failed = 0;
             const uint32_t n = kv_out() ? ubatch_for(n_tokens_all) : cparams.n_ubatch_gen;
             if (cparams.n_ubatch > n) {

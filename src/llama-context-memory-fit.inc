@@ -228,6 +228,20 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
         ctx_grow_need = ctx_grow_need > 0 ? std::min(ctx_grow_need, need) : need;
     }
 
+    // The large ubatch of a prompt can want more VRAM than slots and cache can give (Qwen4 at 100k cells: 1.6 GB on a
+    // 6 GB card). A prompt in more passes is better than a refused one, and the next prompt tries the large size again
+    const auto ubatch_smaller = [&]() {
+        if (cparams.n_ubatch_gen == 0 || cparams.n_ubatch <= cparams.n_ubatch_gen) {
+            return false;
+        }
+        n_ubatch_failed  = cparams.n_ubatch;
+        cparams.n_ubatch = std::max(cparams.n_ubatch/2, cparams.n_ubatch_gen);
+        memory->set_ubatch_cells(cparams.n_ubatch);
+        LLAMA_LOG_WARN("set_n_ctx: no room for the compute buffers of n_ubatch = %u at n_ctx = %u, trying %u\n",
+                n_ubatch_failed, cparams.n_ctx, cparams.n_ubatch);
+        return true;
+    };
+
     // A reserve that fails leaves the graph allocator holding no buffers at all, so the
     // context cannot be carried forward in that state - the next decode() would place tensors
     // against buffers that are not there. The measurement above can still be overtaken by
@@ -250,6 +264,10 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
         if (memory->spill_layers()) {
             LLAMA_LOG_INFO("%s: moved the KV cache to host memory to fit the compute buffers at n_ctx = %u\n",
                     __func__, n_ctx_new);
+            continue;
+        }
+
+        if (ubatch_smaller()) {
             continue;
         }
 
@@ -281,6 +299,9 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
             }
             if (memory->spill_layers()) {
                 LLAMA_LOG_INFO("%s: moved the KV cache to host memory to restore n_ctx = %u\n", __func__, n_ctx_old);
+                continue;
+            }
+            if (ubatch_smaller()) {
                 continue;
             }
             restored = false;
@@ -1346,8 +1367,15 @@ void llama_context::kv_back_before_slots() {
 }
 
 bool llama_context::kv_out() const {
-    return (memory && memory->spilled_bytes(SIZE_MAX) > 0) ||
-        (!expert_hotstore && ctx_sibling && ctx_sibling->memory && ctx_sibling->memory->spilled_bytes(SIZE_MAX) > 0);
+    // The buffers of n_ubatch_gen stage the window of a cache that is in host memory for good (--kv-cpu-layers): 5 hot
+    // slots at 100k cells, ~6 ms per step. To go below n_ubatch_gen and back takes ~1 s, too much for each message of a
+    // few hundred tokens. So only from a large ubatch, where the store is planted anew in any case, or after enough steps
+    const bool pays = cparams.n_ubatch > cparams.n_ubatch_gen || n_steps_ubatch_gen >= N_STEPS_UBATCH_GEN;
+    const auto out  = [&](const llama_memory_i * mem) {
+        return mem && (mem->spilled_bytes(SIZE_MAX) > 0 || (pays && mem->main_in_host()));
+    };
+
+    return out(memory.get()) || (!expert_hotstore && ctx_sibling && out(ctx_sibling->memory.get()));
 }
 
 uint32_t llama_context::ubatch_for(uint32_t n_tokens) const {

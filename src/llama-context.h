@@ -158,10 +158,12 @@ struct llama_context {
 
     // The ubatch below n_ubatch_gen that takes a generation step in one pass: one token per active sequence plus its draft.
     // Used only while a KV cache of this context or its target is in host memory: the difference in buffers can bring it
-    // back, while a few hot slots more are not worth the switch at every turn
+    // back, while a few hot slots more are not worth the switch at every turn, see kv_out()
     bool     kv_out() const;
     uint32_t ubatch_for(uint32_t n_tokens) const;
     bool     ubatch_prompt = true; // the last batch was not a generation step
+    static constexpr uint32_t N_STEPS_UBATCH_GEN = 192;
+    uint32_t n_steps_ubatch_gen = 0; // generation steps since the ubatch is n_ubatch_gen
     uint32_t n_ubatch_failed = 0; // smallest large ubatch that did not fit since the last generation step
 
     // smallest free memory of the GPUs this context uses, SIZE_MAX without a GPU
