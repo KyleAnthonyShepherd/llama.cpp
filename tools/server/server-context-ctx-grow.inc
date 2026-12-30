@@ -86,7 +86,10 @@
         const auto n_headroom = [&](const server_task & task) {
             const int32_t n_predict = task.params.n_predict;
             const int32_t n_gen_max = n_predict >= 0 ? n_predict : params_base.n_ctx_max;
-            return std::min(n_gen_max, params_base.n_ctx_grow_headroom);
+            // at least one cell, also for n_predict = 0 (a prompt that is only cached): a prompt that fills the cache
+            // to its last cell is refused before it is processed. The cache size is a multiple of 256, so without
+            // this cell a prompt of e.g. 8192 tokens grew the cache to 8192 and then did not fit it
+            return std::max(1, std::min(n_gen_max, params_base.n_ctx_grow_headroom));
         };
 
         // the heads of a hydra share one unified pool: the root once, then every head's tail and headroom. Sized
