@@ -49,6 +49,8 @@ Experiments measured and dropped (reports kept): L3 prefetch of the next layer's
 | recurrent and hybrid models: state cells made per sequence on demand, not for every sequence id at load | | needed by hydra heads; `PLAN-parallel-pages.md` |
 | a per-request context budget, so an agent keeps room to wrap up | `--ctx-limit N`, request field `n_ctx_limit` | stop type `ctx_limit` |
 | KV of the first N layers in host memory | `--kv-cpu-layers N` | `PLAN-kv-host-streaming.md` |
+| Qwen4: with that KV in host memory the GPU reads only the rows that sparse attention picked | on by itself; `--kv-cpu-layers 99` keeps all of it there and gives the VRAM to hot experts | simulated 1660 Ti at 77k tokens: 65-68 ms per step, 87-92 with the KV in VRAM, 278 with the whole KV copied. `LLAMA_KV_PINNED=0` does it without pinning the KV: 71-76. `PLAN-qwen4-vram-priority.md` section 8 |
+| Qwen4 and Qwen3.5 MoE prompts on cards without tensor cores (`GGML_CUDA_NO_MMA`): attention reads row lists, not the whole cache | on by itself; `LLAMA_KV_ROWS_DISABLE=1` turns it off | simulated 1660 Ti, 12k tokens on top of 77k: 192 -> 568 t/s. `PLAN-qwen4-vram-priority.md` section 9 |
 | KV layers spill to host memory when growth does not fit in VRAM, and come back when idle | `--kv-spill-margin` | placement uses real free VRAM (NVML), not the WDDM budget |
 | SWA cache sized for the current ubatch and for the sequences that hold state | | `PLAN-inkling2-mini.md` 13, 17 |
 | CPU flash attention decode for quantized KV, grouped by query head, AVX-512 VNNI for q8_0 | | |
