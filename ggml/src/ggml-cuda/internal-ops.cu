@@ -1086,6 +1086,8 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+#include "internal-ops-kv-gather.inc" // fork: rows of a K/V cache
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -1095,6 +1097,7 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_kv_gather_rows", ggml_cuda_internal_kv_gather_supported,  ggml_cuda_internal_kv_gather    }, // fork
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

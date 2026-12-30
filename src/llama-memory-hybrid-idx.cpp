@@ -301,6 +301,10 @@ bool llama_memory_hybrid_idx::spill_minor(size_t budget) {
     return mem_idx->spill_layers();
 }
 
+bool llama_memory_hybrid_idx::main_in_host() const {
+    return get_mem_attn()->get_in_host();
+}
+
 bool llama_memory_hybrid_idx::unspill_layers(bool force) {
     const bool attn = llama_memory_hybrid::unspill_layers(force);
     const bool idx  = mem_idx && mem_idx->unspill_layers(force);

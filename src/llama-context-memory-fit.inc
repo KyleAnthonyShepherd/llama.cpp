@@ -58,6 +58,9 @@ int32_t llama_context::set_n_ctx(uint32_t n_ctx_new) {
         }
     }
 
+    // the GPU may still read the old buffers, also from host memory
+    synchronize();
+
     const bool is_grow = n_ctx_new > cparams.n_ctx;
 
     const uint32_t n_ctx_old     = cparams.n_ctx;
@@ -369,8 +372,19 @@ bool llama_context::seq_reserve(uint32_t n) {
         ok = memory->seq_reserve(n);
     }
 
+    // no slots left to give: the KV cache makes way, slower heads are better than a refused request
+    const bool spilled = !ok && is_grow && memory->spill_layers();
+    if (spilled) {
+        LLAMA_LOG_WARN("%s: moved the KV cache to host memory for the state cells of %u sequences\n", __func__, n);
+        kv_back_n_ctx = 0;
+        ok = memory->seq_reserve(n);
+    }
+
     if (!ok) {
         ggml_backend_set_vram_strict(false);
+        if (spilled) {
+            reserve_worst_case_graph();
+        }
         LLAMA_LOG_WARN("%s: could not make state cells for %u sequences (%u now)\n", __func__, n, n_old);
         return false;
     }
@@ -465,6 +479,9 @@ bool llama_context::spill_kv(size_t need_bytes) {
 }
 
 bool llama_context::unspill_kv(bool force) {
+    // the GPU may still read the rows of a step from the host memory that goes away
+    synchronize();
+
     if (!memory || !memory->unspill_layers(force)) {
         return false;
     }
@@ -1374,8 +1391,11 @@ bool llama_context::grow_ubatch(uint32_t n_tokens) {
 
     // Each ubatch of a prompt uploads the experts once, so a small one costs seconds for every pass more, and the KV cache
     // in host memory costs one copy per pass. It comes back when the generation starts
-    if (expert_hotstore && memory && cparams.n_ubatch < std::min(n_tokens, cparams.n_ubatch_max)/2 && spill_kv(SIZE_MAX)) {
+    // With the main cache there already only a small one moves, that pays for any larger size
+    const uint32_t n_want = std::min(n_tokens, cparams.n_ubatch_max);
+    if (expert_hotstore && memory && cparams.n_ubatch < (memory->main_in_host() ? n_want : n_want/2) && spill_kv(SIZE_MAX)) {
         LLAMA_LOG_WARN("%s: moved the KV cache to host memory for a prompt of %u tokens, the ubatch was %u\n", __func__, n_tokens, cparams.n_ubatch);
+        release_ubatch(); // the buffers of a size in between would be in the way of the full one
         n_ubatch_failed = 0;
         res = grow() || res;
     }

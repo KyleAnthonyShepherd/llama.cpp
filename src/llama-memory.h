@@ -178,6 +178,11 @@ struct llama_memory_i {
         return false;
     }
 
+    // the main cache is in host memory for good or for now, spill_layers() would only move the smaller ones
+    virtual bool main_in_host() const {
+        return false;
+    }
+
     virtual bool unspill_layers(bool force) {
         GGML_UNUSED(force);
 

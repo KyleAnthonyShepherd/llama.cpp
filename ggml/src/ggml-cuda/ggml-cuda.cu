@@ -2093,7 +2093,7 @@ static std::mutex ggml_cuda_host_ranges_mutex;
 static std::vector<ggml_cuda_host_range> ggml_cuda_host_ranges;
 
 // device address of [ptr, ptr + size) if it lies in one pinned host buffer, else nullptr
-static void * ggml_cuda_host_dev_ptr(const void * ptr, size_t size) {
+void * ggml_cuda_host_dev_ptr(const void * ptr, size_t size) {
     std::lock_guard<std::mutex> lock(ggml_cuda_host_ranges_mutex);
     const char * p = (const char *) ptr;
     for (const auto & r : ggml_cuda_host_ranges) {
@@ -2590,6 +2590,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+}
+
+// fork: for ggml_backend_sched_upload_rows()
+static void ggml_backend_cuda_clear_async(ggml_backend_t backend, ggml_tensor * tensor, size_t offset, size_t size) {
+    CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, 0, size, ((ggml_backend_cuda_context *) backend->context)->stream()));
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -4716,6 +4721,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_devlaunch_release") == 0) {
         return (void *)ggml_backend_cuda_devlaunch_release;
+    }
+    if (strcmp(name, "ggml_backend_cuda_clear_async") == 0) { // fork
+        return (void *)ggml_backend_cuda_clear_async;
     }
     if (strcmp(name, "ggml_backend_dev_free_vram") == 0) {
         return (void *)ggml_backend_cuda_device_free_vram;

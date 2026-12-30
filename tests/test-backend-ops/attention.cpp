@@ -1145,6 +1145,56 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// fork: GGML_OP_CUSTOM "ggml_internal_kv_gather_rows", listed rows of a K/V cache, -1 gives zeros
+struct test_kv_gather_rows : public test_case {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   n_head;
+    const int64_t   n_kv;
+    const int64_t   n_res;
+    const int64_t   n_list;
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, n_embd, n_head, n_kv, n_res, n_list);
+    }
+
+    test_kv_gather_rows(ggml_type type, int64_t n_embd, int64_t n_head, int64_t n_kv, int64_t n_res, int64_t n_list)
+        : type(type), n_embd(n_embd), n_head(n_head), n_kv(n_kv), n_res(n_res), n_list(n_list) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * kv = ggml_new_tensor_3d(ctx, type, n_embd, n_head, n_kv);
+        ggml_set_name(kv, "kv");
+
+        ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_res, n_list);
+        ggml_set_name(rows, "rows");
+
+        ggml_tensor * args[] = { kv, rows };
+        ggml_tensor * out = ggml_custom_4d(ctx, type, n_embd, n_head, n_res, n_list, args, 2, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_kv_gather_rows"));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        std::uniform_int_distribution<int32_t> dis(-n_kv/4, n_kv - 1);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int32_t & x : data) {
+                    x = std::max(dis(rng), -1);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
 using set_fa_vec_override_t   = void (*)(int, int);
 using clear_fa_vec_override_t = void (*)(void);
@@ -1277,6 +1327,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    // fork
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_kv_gather_rows(type, 128, 4, 300, 256,  1));
+        test_cases.emplace_back(new test_kv_gather_rows(type, 128, 4, 9000, 2304, 3));
+        test_cases.emplace_back(new test_kv_gather_rows(type, 64, 1, 17, 33, 5));
     }
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {

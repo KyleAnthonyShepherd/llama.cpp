@@ -11,6 +11,9 @@
 
 bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
 
+// fork: device address of [ptr, ptr + size) if it lies in one pinned host buffer, else nullptr
+void * ggml_cuda_host_dev_ptr(const void * ptr, size_t size);
+
 // false if the node is not an internal op of this backend
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 

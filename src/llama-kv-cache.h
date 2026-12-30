@@ -183,6 +183,7 @@ public:
 
     // changes when the K/V tensors are replaced (also the tensors of the shared source cache): a graph built on the old ones is stale
     uint32_t get_layout_id() const;
+    bool     get_in_host() const; // fork
 
     bool get_has_shift() const;
 
@@ -530,6 +531,7 @@ public:
     uint32_t get_n_kv_pos_contiguous() const;
     uint32_t get_size() const;
     uint32_t get_layout_id() const;
+    bool     get_in_host() const; // fork
 
     // K/V cells of the banded attention for the current ubatch, 0 = dense. A sequence stored as cells c0 + pos
     // leaves order empty (the cells are viewed in place); otherwise order gets the cells sorted by position

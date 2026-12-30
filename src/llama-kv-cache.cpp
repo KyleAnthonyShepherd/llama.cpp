@@ -166,7 +166,8 @@ llama_kv_cache::llama_kv_cache(
     const bool is_mla = hparams.is_mla();
 
     // the first kv_cpu_layers cached layers stay in host memory, see llama_model_params
-    int32_t n_kv_host_left = std::max(0, model.kv_cpu_layers());
+    // fork: not those of a sparse attention indexer, it is small and scored whole at each step
+    int32_t n_kv_host_left = strcmp(name_tag, "idx_") == 0 ? 0 : std::max(0, model.kv_cpu_layers());
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -229,7 +230,9 @@ llama_kv_cache::llama_kv_cache(
             auto * dev = model.dev_layer(il);
 
             // pinned memory the GPU can read in place (see ggml_backend_dev_caps::host_buffer_read)
-            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_host_buffer_type(dev)) {
+            // fork: LLAMA_KV_PINNED=0 takes memory that the system can swap, the CPU then copies for the GPU, which is slower
+            static const bool pinned = !getenv("LLAMA_KV_PINNED") || atoi(getenv("LLAMA_KV_PINNED")) != 0;
+            if (pinned && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_host_buffer_type(dev)) {
                 buft_host = ggml_backend_dev_host_buffer_type(dev);
             }
 
@@ -1271,6 +1274,20 @@ uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
+}
+
+// fork: a GPU computes with a layer of this cache that is in host memory (spill, --kv-cpu-layers)
+bool llama_kv_cache::get_in_host() const {
+    if (n_stream != 1 || v_trans) {
+        return false;
+    }
+    for (const auto & layer : layers) {
+        ggml_backend_dev_t dev = layer.k->buffer && model.dev_layer(layer.il) ? model.dev_layer(layer.il) : nullptr;
+        if (layer.v && dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_buffer_is_host(layer.k->buffer)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t llama_kv_cache::get_layout_id() const {
@@ -3335,6 +3352,10 @@ uint32_t llama_kv_cache_context::get_n_kv_banded(std::vector<int32_t> * order, b
 
 uint32_t llama_kv_cache_context::get_size() const {
     return kv->get_size();
+}
+
+bool llama_kv_cache_context::get_in_host() const {
+    return kv->get_in_host();
 }
 
 uint32_t llama_kv_cache_context::get_layout_id() const {

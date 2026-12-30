@@ -1315,6 +1315,10 @@ struct ggml_backend_sched {
     dl_queue_t   dl_queue[GGML_SCHED_MAX_BACKENDS];
     dl_release_t dl_release[GGML_SCHED_MAX_BACKENDS];
 
+    // fork: queue zeros into a part of a device tensor, NULL if the backend has no such function
+    typedef void (*clear_async_t)(ggml_backend_t backend, struct ggml_tensor * tensor, size_t offset, size_t size);
+    clear_async_t clear_async[GGML_SCHED_MAX_BACKENDS];
+
     int debug;
 
     // graph size of the current and the previous scheduling, used by the realloc callback and for debugging
@@ -1577,6 +1581,23 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
     }
 
     return buft != NULL && ggml_backend_supports_buft(sched->backends[backend_id], buft);
+}
+
+// fork: the node that collects rows of a K/V cache if t is it or a view of all of it, else NULL
+static struct ggml_tensor * ggml_backend_sched_kv_gather(struct ggml_tensor * t) {
+    struct ggml_tensor * node = t->view_src ? t->view_src : t;
+    const char * id = ggml_internal_op_id(node);
+    return id != NULL && strcmp(id, "ggml_internal_kv_gather_rows") == 0 && ggml_nbytes(t) == ggml_nbytes(node) ? node : NULL;
+}
+
+// fork: a cache in pinned host memory that the node reads a few rows of over the bus, a copy would move all of it
+// the backend refuses the op if it cannot read the memory, then the node runs on the CPU
+static bool ggml_backend_sched_reads_in_place(struct ggml_tensor * node, int j) {
+    if (j != 0 || ggml_backend_sched_kv_gather(node) != node) {
+        return false;
+    }
+    const struct ggml_tensor * src = node->src[j]->view_src ? node->src[j]->view_src : node->src[j];
+    return src->buffer != NULL && ggml_backend_buffer_is_host(src->buffer);
 }
 
 static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, struct ggml_tensor * node, int cur_backend_id, int * node_backend_id) {
@@ -1911,6 +1932,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 const int src_backend_id = sched->hv_tensor_backend_ids[src_id];
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
+                if (ggml_backend_sched_reads_in_place(node, j)) {
+                    continue; // fork
+                }
+
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
                     const bool is_split_host_copy = sched->n_copies == 1 && ggml_backend_sched_is_host_weight(src);
                     bool new_copy = tensor_id_copy(src_id, cur_backend_id, 0) == NULL;
@@ -1926,6 +1951,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                 break;
                             }
                         }
+                    }
+                    // fork: the empty end of the lists is cleared on the device, see ggml_backend_sched_upload_rows
+                    if (struct ggml_tensor * gather = ggml_backend_sched_kv_gather(src)) {
+                        ggml_set_op_params_i32(gather, GGML_INTERNAL_OP_PARAMS, sched->n_copies == 1 && sched->clear_async[cur_backend_id] != NULL);
                     }
                     // create a copy of the input in the split's backend
                     if (new_copy) {
@@ -2312,6 +2341,37 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
 #include "ggml-backend-sched-prefetch.inc" // fork: scheduler: host expert prefetch (-epf) and split overlap helpers
 
+// fork: rows of a K/V cache that the CPU gathered: upload each list up to its last row, the device clears the empty end
+// can_queue = false: clear it here instead, the caller copies everything
+static bool ggml_backend_sched_upload_rows(ggml_backend_sched_t sched, int backend_id, struct ggml_tensor * input, struct ggml_tensor * input_cpy, bool can_queue) {
+    const struct ggml_tensor * gather = ggml_backend_sched_kv_gather(input);
+    if (gather == NULL || ggml_get_op_params_i32(gather, GGML_INTERNAL_OP_PARAMS) == 0) {
+        return false;
+    }
+    const struct ggml_tensor * rows = gather->src[1];
+    for (int64_t l = 0; l < rows->ne[1]; l++) {
+        const int32_t * list = (const int32_t *) ((const char *) rows->data + l*rows->nb[1]);
+        int64_t n = rows->ne[0];
+        while (n > 0 && (list[n - 1] < 0 || list[n - 1] >= gather->src[0]->ne[2])) {
+            n--;
+        }
+        const size_t offs = l*gather->nb[3];
+        const size_t size = n*gather->nb[2];
+        const size_t end  = gather->nb[3] - size;
+        if (!can_queue) {
+            memset((char *) gather->data + offs + size, 0, end);
+            continue;
+        }
+        if (size > 0) {
+            ggml_backend_tensor_set_async(sched->backends[backend_id], input_cpy, (const char *) gather->data + offs, offs, size);
+        }
+        if (end > 0) {
+            sched->clear_async[backend_id](sched->backends[backend_id], input_cpy, offs + size, end);
+        }
+    }
+    return can_queue;
+}
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id, ggml_backend_sched_copy_state & st) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2386,9 +2446,12 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     const bool up = async_ok && sched->fast_async_host_input[split_backend_id] && sched->up_events[split_backend_id] != NULL &&
         input->buffer && ggml_backend_buffer_is_host(input->buffer) && input_backend != NULL && input_backend->iface.synchronize == NULL &&
         split_backend->iface.set_tensor_async && ggml_backend_sched_in_default_buft(split_backend, input_cpy);
+    const bool rows_up = ggml_backend_sched_upload_rows(sched, split_backend_id, input, input_cpy, up); // fork
     if (up) {
         SCHED_COUNT_C("up_async", input, input_cpy);
-        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        if (!rows_up) {
+            ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        }
         if (!host_weight) {
             // a pinned source is read later by the copy engine, the host must not overwrite it before
             ggml_backend_event_record(sched->up_events[split_backend_id], split_backend);
@@ -2707,7 +2770,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             struct ggml_tensor * in  = sp->inputs[j].tensor;
             struct ggml_tensor * cpy = ggml_backend_sched_split_input_copy(sched, sp, j);
             ggml_backend_t in_backend = ggml_backend_sched_get_tensor_backend(sched, in);
-            if (ggml_backend_sched_is_host_weight(in) || in->buffer == NULL || !ggml_backend_buffer_is_host(in->buffer) ||
+            if (ggml_backend_sched_is_host_weight(in) || ggml_backend_sched_kv_gather(in) || in->buffer == NULL || !ggml_backend_buffer_is_host(in->buffer) ||
                     in_backend == NULL || in_backend->iface.synchronize != NULL || !ggml_backend_sched_in_default_buft(backend, cpy) ||
                     ggml_nbytes(in) == 0) {
                 return;
@@ -3086,6 +3149,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
                 sched->dl_ready[b]   = (ggml_backend_sched::dl_ready_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_devlaunch_ready");
                 sched->dl_queue[b]   = (ggml_backend_sched::dl_queue_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_devlaunch_queue");
                 sched->dl_release[b] = (ggml_backend_sched::dl_release_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_devlaunch_release");
+                sched->clear_async[b] = (ggml_backend_sched::clear_async_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_clear_async"); // fork
             }
         }
     }

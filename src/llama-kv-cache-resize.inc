@@ -45,7 +45,11 @@ size_t llama_kv_cache::resize_peak_bytes(uint32_t n_new) const {
     size_t bytes_old = 0;
     size_t hold_max  = 0;
 
+    // layers in host memory stay there when the cache grows, they ask nothing of the device
     for (const auto & [_, buf] : ctxs_bufs) {
+        if (ggml_backend_buffer_is_host(buf.get())) {
+            continue;
+        }
         const size_t bytes = ggml_backend_buffer_get_size(buf.get());
 
         bytes_old += bytes;
@@ -56,6 +60,10 @@ size_t llama_kv_cache::resize_peak_bytes(uint32_t n_new) const {
     size_t new_max   = 0;
 
     for (size_t i = 0; i < layers.size(); ++i) {
+        if (ggml_backend_buffer_is_host(layers[i].k->buffer)) {
+            continue;
+        }
+
         const layer_storage ls = build_layer_storage(i, n_new);
         if (!ls.ctx) {
             return 0;

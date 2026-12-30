@@ -12577,6 +12577,8 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+#include "ops-kv-gather.inc" // fork: rows of a K/V cache
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12585,6 +12587,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_kv_gather_rows", ggml_compute_forward_kv_gather_rows }, // fork
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

@@ -873,7 +873,9 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        const uint32_t n_gather = gather_group(params.cparams, params.ubatch, mctx, kpool, n_sel); // fork
+        res &= gather            == (n_gather > 0);
+        res &= n_group           == (n_gather > 0 ? n_gather : sel_group(params.cparams, params.ubatch));
 
         return res;
     }
@@ -898,6 +900,31 @@ public:
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
+    // fork: rows of a list of gather_group() tokens, it is never longer than all the cells the blocks can name
+    static uint32_t n_gather_rows(uint32_t n_sel, uint32_t n_group, uint32_t kpool, uint32_t n_pool) {
+        return std::min<uint32_t>(n_sel_rows(n_sel, n_group), GGML_PAD(n_pool*kpool + n_group*(kpool - 1), 256));
+    }
+
+    // fork: tokens per cell list if K/V are in host memory and the step reads only the listed rows, 0 to copy the window
+    // one list serves up to 32 tokens, also of several sequences: the picks overlap, and each row crosses the bus once
+    // a power of 2, then the attention skips the empty end of the list
+    // needs no kv_rows attention, so it is also there for GPUs without tensor cores
+    static uint32_t gather_group(const llama_cparams & cparams, const llama_ubatch & ubatch, const llama_memory_hybrid_idx_context * mctx, uint32_t kpool, uint32_t n_sel) {
+        // the probes look at the graph of a prompt
+        if (!cparams.flash_attn || !cparams.fused_top_k_mask || cparams.auto_fkvr || cparams.auto_ftkm || !mctx->get_attn()->get_in_host()) {
+            return 0;
+        }
+        static const bool off = getenv("LLAMA_KV_GATHER") && atoi(getenv("LLAMA_KV_GATHER")) == 0;
+        uint32_t n_group = 1;
+        while (n_group < ubatch.n_tokens && n_group < 32) {
+            n_group *= 2;
+        }
+        const uint32_t n_lists = (ubatch.n_tokens + n_group - 1)/n_group;
+        // the rows take VRAM as the window would, at least those of 16 tokens: 4 hydra heads with 3 drafts each
+        const uint32_t n_max   = std::max<uint32_t>(mctx->get_attn()->get_n_kv(), n_sel_rows(n_sel, 16));
+        return !off && n_lists*n_gather_rows(n_sel, n_group, kpool, mctx->get_n_kpool()) <= n_max ? n_group : 0;
+    }
+
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
@@ -914,6 +941,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    bool     gather  = false; // fork: see gather_group
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -945,7 +973,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_group = llm_graph_input_kpool::gather_group(cparams, ubatch, mctx_hyb, kpool, inp->n_sel); // fork
+    inp->gather  = inp->n_group > 0;
+    if (!inp->gather) {
+        inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1161,7 +1193,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_group = inp_kpool->n_group;
-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+        const int64_t n_res   = inp_kpool->gather ? llm_graph_input_kpool::n_gather_rows(inp_kpool->n_sel, n_group, kpool, n_pool) : // fork
+            llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
 
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
@@ -1242,6 +1275,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     return sel;
 }
 
+// fork: the rows of a K or V view that the lists [n_res, n_lists] name, as [n_embd_head, n_head_kv, n_res, n_lists]
+// the GPU reads them from pinned host memory itself, no other row is copied
+ggml_tensor * llama_model_qwen4exp::graph::build_kv_gather(ggml_tensor * kv, ggml_tensor * rows, int il) {
+    ggml_tensor * args[] = { kv, rows };
+    ggml_tensor * res = ggml_custom_4d(ctx0, kv->type, kv->ne[0], kv->ne[1], rows->ne[0], rows->ne[1], args, 2,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_kv_gather_rows"));
+    cb(res, "qsa_kv_gather", il);
+
+    // the scheduler would place it next to the cache, on the CPU. That is right only if the GPU cannot read this memory
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) == model.dev_layer(il) && ggml_backend_supports_op(backend, res)) {
+            ggml_backend_sched_set_tensor_backend(sched, res, backend);
+            break;
+        }
+    }
+    return res;
+}
+
 // Dense GQA self-attention over the cells that the QSA mask keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1251,6 +1303,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             sel,
         ggml_tensor *             sel_rows,
         int64_t                   n_sel,
+        bool                      gather,
         float                     kq_scale,
         int                       il) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
@@ -1300,6 +1353,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // where a view of q in place of the pad would let q's memory be reused before the attention reads it
         q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
         cb(q, "q_qsa", il);
+
+        // fork: only the listed rows leave host memory, then plain flash attention over them
+        if (gather) {
+            k = build_kv_gather(k, sel_rows, il);
+            v = build_kv_gather(v, sel_rows, il);
+            sel_rows = nullptr;
+        }
 
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
@@ -1389,7 +1449,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     } else if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, inp_kpool->gather, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,
