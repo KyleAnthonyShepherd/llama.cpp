@@ -184,6 +184,7 @@ public:
     // changes when the K/V tensors are replaced (also the tensors of the shared source cache): a graph built on the old ones is stale
     uint32_t get_layout_id() const;
     bool     get_in_host() const; // fork
+    bool     idx_raw_only() const; // fork: the cache of a k-pool indexer whose pooled keys are in a table, see llama-memory-hybrid-idx-table.inc
 
     bool get_has_shift() const;
 

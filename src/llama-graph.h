@@ -1720,3 +1720,7 @@ struct llm_graph_context {
 
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);
+
+// fork: rope with the M-RoPE sections of the model if it has them, for graphs outside of llm_graph_context
+struct llama_rope_params;
+ggml_tensor * llama_build_rope(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * pos, const llama_hparams & hparams, const llama_rope_params & rp);

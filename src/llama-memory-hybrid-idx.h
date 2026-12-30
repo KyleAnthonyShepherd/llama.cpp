@@ -125,6 +125,22 @@ public:
         return res;
     }
 
+    // fork: the pooled keys have a dense table of their own, the cache rows hold the raw keys only (indexer_kpool_row = 1)
+    // see llama-memory-hybrid-idx-table.inc
+    static constexpr uint32_t KPOOL_STALE_MAX = 256; // more stale pools than this are made again by a memory update
+
+    bool               kpool_has_table()                const { return kpool_tab != nullptr; }
+    uint32_t           kpool_table_id()                 const; // changes when the tensors do
+    ggml_tensor      * kpool_table_get(int32_t il)      const; // nullptr without a table
+    ggml_backend_dev_t kpool_raw_host_dev(int32_t il)   const; // the GPU that reads the raw keys of the layer from host memory, else nullptr
+    int32_t            kpool_slot(int64_t cell)         const; // the slot of the pool whose last member is in this cell
+    uint32_t           kpool_slot_pad()                 const;
+    void               kpool_slot_take(int64_t cell);
+    const std::vector<uint32_t> & kpool_slots_free()    const;
+    const std::vector<uint32_t> & kpool_slots_free(uint32_t n_want); // looks for slots of dropped pools if there are fewer
+    bool               kpool_repool_need();
+    bool               kpool_table_apply(llama_context * lctx);
+
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
@@ -141,6 +157,22 @@ private:
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    // fork: see llama-memory-hybrid-idx-table.inc
+    struct kpool_table;
+    std::unique_ptr<kpool_table> kpool_tab;
+    bool kpool_tab_grow = false;
+
+    void     kpool_table_init(const llama_model & model, bool no_alloc, bool offload, const layer_filter_cb & filter_idx);
+    bool     kpool_table_alloc();
+    uint32_t kpool_table_slots(uint32_t n_cells) const;
+    size_t   kpool_table_bytes(uint32_t n_cells) const;
+    bool     kpool_table_update(const std::vector<llama_ubatch> & ubatches);
+    bool     kpool_table_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
+    void     kpool_table_breakdown(std::map<ggml_backend_buffer_type_t, size_t> & mb) const;
+    void     kpool_slot_gc();
+    bool     kpool_repool(llama_context * lctx);
+    template <typename F> void kpool_stale_each(const F & fn) const;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -168,7 +200,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd, ggml_tensor * table); // fork: table
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -220,12 +252,18 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool_new(const llama_ubatch & ubatch) const; // fork: at most what a batch of this size can have
+    uint32_t get_kpool_layout() const; // fork: changes when the tensors of the index do
+    const llama_memory_hybrid_idx * get_mem() const { return mem; } // fork
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
+    // new_pool_old, new_pool_cur (I32 [kpool*n_new], fork, can be null): new_pool_idxs in two parts for raw keys in host
+    // memory: the cells of earlier ubatches, -1 for others, and the tokens of this ubatch, n_tokens for others
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * new_pool_old = nullptr, ggml_tensor * new_pool_cur = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
@@ -243,6 +281,10 @@ private:
 
     // update context only: the pool bound grew, see llama_memory_hybrid_idx::kpool_reserve_stale
     const bool reserve_stale = false;
+    const bool repool        = false;   // fork: update context only, see llama_memory_hybrid_idx::kpool_repool_need
+    llama_context * lctx     = nullptr; // fork: update context only
+
+    bool kpool_full = false; // fork: made for the graph reserve
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
@@ -265,3 +307,10 @@ private:
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
 };
+
+// fork: the rows of a cache [n_embd_head, n_head, n_cells] that the lists [n_res, n_lists] name, a row < 0 gives zeros
+// the GPU reads them from pinned host memory itself, no other row is copied
+ggml_tensor * llama_build_kv_gather(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_dev_t dev, ggml_tensor * kv, ggml_tensor * rows);
+
+// fork: the mean [n_embd, n_pool] over the members of each pool, rows: [n_embd, kpool, n_pool]
+ggml_tensor * llama_build_kpool_mean(ggml_context * ctx, ggml_tensor * rows);

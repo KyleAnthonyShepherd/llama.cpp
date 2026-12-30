@@ -1918,6 +1918,11 @@ static ggml_tensor * build_rope_impl(ggml_context * ctx, ggml_tensor * cur, ggml
             rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
 }
 
+// fork
+ggml_tensor * llama_build_rope(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * pos, const llama_hparams & hparams, const llama_rope_params & rp) {
+    return build_rope_impl(ctx, cur, pos, hparams, rp);
+}
+
 ggml_tensor * llm_graph_context::build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const {
     return build_rope_impl(ctx0, cur, pos, hparams, model.get_rope_params(cparams, il));
 }

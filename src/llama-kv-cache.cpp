@@ -166,8 +166,10 @@ llama_kv_cache::llama_kv_cache(
     const bool is_mla = hparams.is_mla();
 
     // the first kv_cpu_layers cached layers stay in host memory, see llama_model_params
-    // fork: not those of a sparse attention indexer, it is small and scored whole at each step
-    int32_t n_kv_host_left = strcmp(name_tag, "idx_") == 0 ? 0 : std::max(0, model.kv_cpu_layers());
+    // fork: not those of a sparse attention indexer that is scored whole at each step. With the pooled keys in a table
+    // of their own the graph reads a few raw keys per step, see llama-memory-hybrid-idx-table.inc
+    const bool idx_scored = strcmp(name_tag, "idx_") == 0 && !(hparams.indexer_kpool > 0 && hparams.indexer_kpool_row == 1 && (type_k == GGML_TYPE_F16 || type_k == GGML_TYPE_F32));
+    int32_t n_kv_host_left = idx_scored ? 0 : std::max(0, model.kv_cpu_layers());
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -1288,6 +1290,10 @@ bool llama_kv_cache::get_in_host() const {
         }
     }
     return false;
+}
+
+bool llama_kv_cache::idx_raw_only() const {
+    return hparams.is_mla() && hparams.indexer_kpool > 0 && hparams.indexer_kpool_row == 1;
 }
 
 uint32_t llama_kv_cache::get_layout_id() const {
@@ -2685,7 +2691,9 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         // Write row size of key
         const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
-        io.write(&k_size_row, sizeof(k_size_row));
+        // fork: state_read_data() also takes the older rows with the pooled key, so the compatibility id stays the same
+        const uint64_t k_size_row_id = io.layout_only() && idx_raw_only() ? 2*k_size_row : k_size_row;
+        io.write(&k_size_row_id, sizeof(k_size_row_id));
 
         // Read each range of cells of k_size length and write out
         for (const auto & range : cr.data) {
@@ -3015,6 +3023,20 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         uint64_t k_size_row_ref;
         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        // fork: a state from before the table of pooled keys, its rows are raw key | pooled key
+        if (idx_raw_only() && k_size_row_ref == 2*k_size_row) {
+            std::vector<uint8_t> buf;
+            for (const auto & r : runs) {
+                const size_t n = r.to - r.from;
+                buf.resize(n*k_size_row_ref);
+                io.read(buf.data(), buf.size());
+                for (size_t i = 1; i < n; ++i) {
+                    memmove(buf.data() + i*k_size_row, buf.data() + i*k_size_row_ref, k_size_row);
+                }
+                ggml_backend_tensor_set(k, buf.data(), (size_t) r.from*k_size_row, n*k_size_row);
+            }
+            continue;
+        }
         if (k_size_row != k_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;

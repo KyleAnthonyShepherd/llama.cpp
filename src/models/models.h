@@ -3295,6 +3295,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel_rows,
                         int64_t   n_sel,
                            bool   gather,
+                    ggml_tensor * k_store, // fork: expanded with K/V, can be null
                           float   kq_scale,
                             int   il);
 
@@ -3315,6 +3316,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
+                    ggml_tensor ** k_store, // fork: set to the raw keys' copy if the caller must expand it
                             int   il);
 
         ggml_tensor * build_qsa_sel_no_mem(

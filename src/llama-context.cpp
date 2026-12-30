@@ -3165,6 +3165,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                         if (n_target > cparams.n_ctx && set_n_ctx(n_target) == 0) {
                             LLAMA_LOG_INFO("%s: retrying batch size %d after growing n_ctx\n", __func__, balloc->get_n_tokens());
+                            memory_update(false); // fork: a resize can leave work for the memory, too much for the graph of a batch
 
                             continue;
                         }
@@ -3174,6 +3175,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         const uint32_t n_exact = std::min(cparams.n_ctx_max, n_needed);
                         if (n_exact < n_target && n_exact > cparams.n_ctx && set_n_ctx(n_exact) == 0) {
                             LLAMA_LOG_INFO("%s: retrying batch size %d after growing n_ctx to the size it needs\n", __func__, balloc->get_n_tokens());
+                            memory_update(false); // fork: a resize can leave work for the memory, too much for the graph of a batch
 
                             continue;
                         }
