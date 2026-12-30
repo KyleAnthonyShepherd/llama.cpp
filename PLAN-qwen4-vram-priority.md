@@ -173,7 +173,7 @@ Hand-off. ms per step after the first reply, MTP on, one chat state per size loa
 - Reading the rows from RAM costs ~5-7 ms per step at any size. In a short chat the cache is small, so RAM buys only 2-6 slots: not enough.
 - The last ~6 slots are worth the most. The lines cross where about 6 slots are left (~48k here). The point is a number of slots, not of tokens: it moves with the free VRAM.
 - 100k in VRAM mode is the worst case of the old rule: `kv_back_before_slots()` gives up all 13 slots and 2 of 10 layers still do not fit. The rule is from the time when a cache in RAM was copied whole at each step.
-- Proposed rule (not built): when the K/V would leave fewer than ~7 slots and the rows can be gathered, move all of it to RAM and keep it there; `kv_back_before_slots()` leaves it alone. Back to VRAM when a new chat shrinks the context.
+- Superseded by the K/V slots (`PLAN-qwen4-kv-hot-slots.md`), which need no hand-off. Proposed rule (not built): when the K/V would leave fewer than ~7 slots and the rows can be gathered, move all of it to RAM and keep it there; `kv_back_before_slots()` leaves it alone. Back to VRAM when a new chat shrinks the context.
 - Found on the way: the refused 100k prompt, fixed in section 11.
 
 ## 11. What still takes hot slots when the K/V is in RAM, and the refused 100k prompt (2026-12-30)

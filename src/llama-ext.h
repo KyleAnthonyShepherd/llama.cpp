@@ -161,6 +161,10 @@ LLAMA_API bool llama_expert_cold_last(const struct llama_context * ctx, int32_t 
 // FFN weights instead of slots, this and llama_expert_hotstore_free_bytes() work on them and return how many are in VRAM.
 LLAMA_API int32_t llama_expert_hotstore_refit(struct llama_context * ctx);
 
+// K/V slots, the rows of a cache in host memory that the device keeps: how many bytes of rows the steps since the last call
+// read from the device and from host memory. false if the context has none now. It waits for the device
+LLAMA_API bool llama_kv_slots_stats(struct llama_context * ctx, uint64_t * n_device, uint64_t * n_host);
+
 // Adaptive ubatch (n_ubatch_gen > 0): drop the large ubatch's compute buffers to the small ubatch's
 // size, so that something else can have the VRAM for a while (an image encode). The hot store does
 // not take the VRAM back. Pair it with llama_ubatch_restore(), before llama_expert_hotstore_refit().

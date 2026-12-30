@@ -798,6 +798,9 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos, new_pool_old, new_pool_cur);
+        if (slots_epoch) {
+            mctx->get_attn()->set_input_slots(slots_epoch, slots_written); // fork
+        }
     }
 
     // the cells are the ubatch tokens, the blocks are kpool consecutive tokens of one sequence
@@ -946,6 +949,8 @@ public:
     uint32_t n_group = 0; // see sel_group
     bool     gather  = false; // fork: see gather_group
     uint32_t layout  = 0;     // fork: get_kpool_layout() at build time
+    ggml_tensor * slots_epoch   = nullptr; // I64 [1], fork: K/V slots, see llama-kv-cache-slots.inc
+    ggml_tensor * slots_written = nullptr; // I32 [N_SLOTS_WRITTEN], fork
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1317,6 +1322,53 @@ ggml_tensor * llama_model_qwen4exp::graph::build_kv_gather(ggml_tensor * kv, ggm
     return res;
 }
 
+// fork: the same rows of K and V, those that the device has in its slots do not cross the bus
+// false if there are no slots, or if no backend of this graph has the op
+bool llama_model_qwen4exp::graph::build_kv_slots(
+        llm_graph_input_kpool * inp_kpool,
+        ggml_tensor *           bank,
+        ggml_tensor *           tags,
+        ggml_tensor **          k,
+        ggml_tensor **          v,
+        ggml_tensor *           rows,
+        int                     il) {
+    if (!bank) {
+        return false;
+    }
+
+    if (!inp_kpool->slots_epoch) {
+        inp_kpool->slots_epoch   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, 1);
+        inp_kpool->slots_written = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, llama_kv_cache::N_SLOTS_WRITTEN);
+        ggml_set_input(inp_kpool->slots_epoch);
+        ggml_set_input(inp_kpool->slots_written);
+        ggml_build_forward_expand(gf, inp_kpool->slots_epoch);
+        ggml_build_forward_expand(gf, inp_kpool->slots_written);
+    }
+
+    ggml_tensor * args[] = { *k, *v, ggml_reshape_1d(ctx0, rows, ggml_nelements(rows)), bank, tags, inp_kpool->slots_epoch, inp_kpool->slots_written };
+    ggml_tensor * res = ggml_custom_4d(ctx0, (*k)->type, (*k)->ne[0], (*k)->ne[1], ggml_nelements(rows), 2, args, 7,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_kv_gather_slots"));
+
+    // on the device, not next to the cache
+    bool found = false;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && !found; ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) == model.dev_layer(il) && ggml_backend_supports_op(backend, res)) {
+            ggml_backend_sched_set_tensor_backend(sched, res, backend);
+            found = true;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    cb(res, "qsa_kv_slots", il);
+
+    *k = ggml_view_4d(ctx0, res, res->ne[0], res->ne[1], rows->ne[0], rows->ne[1], res->nb[1], res->nb[2], rows->ne[0]*res->nb[2], 0);
+    *v = ggml_view_4d(ctx0, res, res->ne[0], res->ne[1], rows->ne[0], rows->ne[1], res->nb[1], res->nb[2], rows->ne[0]*res->nb[2], res->nb[3]);
+
+    return true;
+}
+
 // Dense GQA self-attention over the cells that the QSA mask keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1325,8 +1377,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             v_cur,
         ggml_tensor *             sel,
         ggml_tensor *             sel_rows,
-        int64_t                   n_sel,
-        bool                      gather,
+        llm_graph_input_kpool *   inp_kpool,
         ggml_tensor *             k_store,
         float                     kq_scale,
         int                       il) {
@@ -1382,9 +1433,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cb(q, "q_qsa", il);
 
         // fork: only the listed rows leave host memory, then plain flash attention over them
-        if (gather) {
-            k = build_kv_gather(k, sel_rows, il);
-            v = build_kv_gather(v, sel_rows, il);
+        if (inp_kpool->gather) {
+            const auto slots = mctx_cur->get_slots(il);
+            if (!build_kv_slots(inp_kpool, slots.bank, slots.tags, &k, &v, sel_rows, il)) {
+                k = build_kv_gather(k, sel_rows, il);
+                v = build_kv_gather(v, sel_rows, il);
+            }
             sel_rows = nullptr;
         }
 
@@ -1397,7 +1451,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, inp_kpool->n_sel, kq_scale, il);
     }
     cb(cur, "kqv_out", il);
 
@@ -1477,7 +1531,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     } else if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, inp_kpool->gather, k_store, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool, k_store, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,

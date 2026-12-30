@@ -1,6 +1,6 @@
 # Plan: K/V hot slots for Qwen4
 
-Written 2026-12-30. Status: plan only, nothing built. Builds on branch `kv-host-rows` (worktree `opt-llama-draftoom`), see `PLAN-qwen4-vram-priority.md` sections 8-11.
+Written 2026-12-30. Status: phases 0 to 5 built the same day, results in section 8. Builds on branch `kv-host-rows` (worktree `opt-llama-draftoom`), see `PLAN-qwen4-vram-priority.md` sections 8-11.
 
 ## 1. The idea
 
@@ -133,3 +133,37 @@ Test in `test-backend-ops`: error must be exactly 0. Cold, warm, written cells, 
 ## 7. Order
 
 The hand-off is not built, the K/V slots replace it. Phase 0 to 5 in order, after the index work is committed.
+
+## 8. Results (2026-12-30)
+
+ms per step, MTP, turns after the first, laptop cool, two runs each in the order slots, RAM, VRAM, 4096 and back. Simulated 1660 Ti = laptop, NO_MMA build, 450 MiB hidden:
+
+| tokens | K/V in VRAM | RAM, no slots | RAM, 4,096 rows | **RAM, 8,192 rows (default)** | rows found in VRAM | expert slots VRAM / default |
+|---|---|---|---|---|---|---|
+| 4k | 53.9 | 61.0 | 58.4 | 58.4 | 98 % | 23 / 29 |
+| 16k | 56.0 | 59.2 | 58.1 | 56.8 | 92 % | 19 / 29 |
+| 48k | 66.1 | 63.9 | 61.1 | **60.6** | 82 % | 8 / 27 |
+| 100k | 88.5 | 69.7 | 66.5 | **67.0** | 72 % | 0 / 24 |
+
+- 3-5 % over RAM without slots at each size, as expected in section 2. One mode is enough: the hand-off is not needed. At 4k the average has the one switch of the compute buffers in it (~1 s per chat), the turn after it takes 53-55 ms in both modes.
+- The laptop's own card (MMA build, one run each): 4k 57 against 52, 48k 59 against 65, 100k 65 against 88.
+- 32k tokens of prompt on top of 16k: 658-685 t/s, 457-466 with the K/V in VRAM. Four hydra heads on 16k: 7.5-9.2 s against 7.6-8.5 s.
+- **Cost:** a message of ~300 tokens in a 48k chat takes ~0.6 s more per turn than with the K/V in VRAM (it was so without slots too): such a batch still copies the window of each layer.
+- RAM: the cache is pinned from the start, 20 KiB per token, 1.9 GB at 100k. Before, only a cache that did not fit was in RAM.
+
+What is different from the plan:
+
+- 4.2 and 4.3: the cache notes each cell that decode writes and sends up to 64 of them with the next graph that has the op, also if other graphs ran in between. More than that, and everything else that writes rows, starts a new epoch.
+- 4.6: missing slots count as "spilled" bytes of the cache. The code that brings a cache back before the hot store then also brings the slots back, and a prompt that lacks room, an image or a lease frees them. No new rules.
+- 4.7: on by itself for Qwen4 with experts in host memory, pinned memory, one stream, F16 or F32, flash attention, and a device that has the op. `LLAMA_KV_SLOTS=N` rows per layer, 0 = as before.
+- Not in the plan: with `-ehs -1` the expert store may take more slots than were fitted at load. The fit counts the compute buffers of `-ubg`, a generation step needs ~200 MiB less. 24 -> 29 slots in a new chat.
+
+Phase 0, real text (documentation, MTP): 82.7 % hits at 48k and 76.9 % at 100k with 8,192 rows, 66.5 and 61.4 % with 4,096. Hydra, 4 heads at 16k: 88 % with 7,600 rows.
+
+Checks:
+
+- `test-backend-ops -o ggml_internal_kv_gather_slots`: four steps over one bank, error exactly 0, 12/12 on both builds. With the drop of written cells taken out 0/12.
+- A build that also reads each row from RAM and compares the bytes: no difference in 6,000 layer steps through new prompts, edits, short chats after long ones, restores, hydra, growth to 100k, plus an image and a GPU lease. With the notes and the reset at a restore taken out: 3,663 of 4,000 bad, and the replies were still fluent, about the wrong subject.
+- 157 models on the CPU; qwen4exp on the GPU with the slots forced, banks of 32, 64 and 8,192 rows; Linux with fatal warnings, nvcc for sm_75.
+
+The home server has not run it. Phase 6 is open.

@@ -6361,6 +6361,16 @@ bool llama_ubatch_restore(struct llama_context * ctx) {
     return ctx->restore_ubatch();
 }
 
+bool llama_kv_slots_stats(struct llama_context * ctx, uint64_t * n_device, uint64_t * n_host) {
+    const auto * memory = ctx->get_memory();
+    if (!memory) {
+        return false;
+    }
+    ctx->synchronize();
+
+    return memory->slots_stats(*n_device, *n_host);
+}
+
 bool llama_kv_spill(struct llama_context * ctx, size_t need_bytes) {
     return ctx->spill_kv(need_bytes);
 }

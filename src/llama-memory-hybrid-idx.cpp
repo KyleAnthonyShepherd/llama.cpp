@@ -320,6 +320,10 @@ bool llama_memory_hybrid_idx::spill_minor(size_t budget) {
     return mem_idx->spill_layers();
 }
 
+bool llama_memory_hybrid_idx::slots_stats(uint64_t & n_bank, uint64_t & n_cache) const {
+    return get_mem_attn()->slots_stats(n_bank, n_cache);
+}
+
 bool llama_memory_hybrid_idx::main_in_host() const {
     return get_mem_attn()->get_in_host();
 }

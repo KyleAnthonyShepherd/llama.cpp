@@ -1195,6 +1195,113 @@ struct test_kv_gather_rows : public test_case {
     }
 };
 
+// fork: GGML_OP_CUSTOM "ggml_internal_kv_gather_slots", a few steps in a row over one bank: the first fills it, then some
+// cells get new rows, the last step has a new epoch if asked for. The CPU does not use the bank, so a stale row is an error
+struct test_kv_gather_slots : public test_case {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ggml_internal_kv_gather_slots";
+    }
+
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   n_kv;
+    const int64_t   n_rows;
+    const int64_t   n_slots;
+    const int64_t   n_written;
+    const bool      new_epoch;
+
+    static constexpr int n_head  = 2;
+    static constexpr int n_steps = 4;
+
+    std::string vars() override {
+        return VARS_TO_STR7(type, n_embd, n_kv, n_rows, n_slots, n_written, new_epoch);
+    }
+
+    double max_nmse_err() override { return 0.0; }
+
+    test_kv_gather_slots(ggml_type type, int64_t n_embd, int64_t n_kv, int64_t n_rows, int64_t n_slots, int64_t n_written, bool new_epoch)
+        : type(type), n_embd(n_embd), n_kv(n_kv), n_rows(n_rows), n_slots(n_slots), n_written(n_written), new_epoch(new_epoch) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * kv[2];
+        for (int j = 0; j < 2; ++j) {
+            kv[j] = ggml_new_tensor_2d(ctx, type, n_embd*n_head, n_kv);
+            ggml_set_name(kv[j], j == 0 ? "k" : "v");
+        }
+
+        ggml_tensor * bank = ggml_new_tensor_4d(ctx, type, n_embd, n_head, 2, n_slots);
+        ggml_set_name(bank, "bank");
+        ggml_tensor * tags = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_slots + 1);
+        ggml_set_name(tags, "tags");
+
+        ggml_tensor * out = nullptr;
+        for (int s = 0; s < n_steps; ++s) {
+            const std::string id = std::to_string(s);
+
+            ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
+            ggml_set_name(rows, ("rows_" + id).c_str());
+            ggml_tensor * written = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_written);
+            ggml_set_name(written, ("written_" + id).c_str());
+            ggml_tensor * epoch = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+            ggml_set_name(epoch, ("epoch_" + id).c_str());
+
+            ggml_tensor * args[7] = { nullptr, nullptr, rows, bank, tags, epoch, written };
+            for (int j = 0; j < 2; ++j) {
+                if (s > 0) {
+                    ggml_tensor * val = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd*n_head, n_written);
+                    ggml_set_name(val, ("new_" + id).c_str());
+                    kv[j] = ggml_set_rows(ctx, kv[j], val, written);
+                }
+                args[j] = ggml_reshape_3d(ctx, kv[j], n_embd, n_head, n_kv);
+            }
+
+            ggml_tensor * cur = ggml_custom_4d(ctx, type, n_embd, n_head, n_rows, 2, args, 7, nullptr, GGML_N_TASKS_MAX,
+                    const_cast<char *>("ggml_internal_kv_gather_slots"));
+            out = out ? ggml_concat(ctx, out, cur, 2) : cur;
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        std::vector<int32_t> pick(n_rows);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = t->name;
+            if (name == "bank" || name == "tags") {
+                std::vector<uint8_t> data(ggml_nbytes(t), 0);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (name.rfind("epoch_", 0) == 0) {
+                const int64_t epoch = new_epoch && name == "epoch_" + std::to_string(n_steps - 1) ? (int64_t(1) << 33) + 7 : 7;
+                ggml_backend_tensor_set(t, &epoch, 0, sizeof(epoch));
+            } else if (name.rfind("rows_", 0) == 0) {
+                // three of four rows are those of the step before, some are listed twice, some are padding
+                std::uniform_int_distribution<int32_t> dis(-n_kv/8, n_kv - 1);
+                for (int32_t & x : pick) {
+                    x = name == "rows_0" || rng() % 4 == 0 ? std::max(dis(rng), -1) : x;
+                }
+                ggml_backend_tensor_set(t, pick.data(), 0, ggml_nbytes(t));
+            } else if (name.rfind("written_", 0) == 0) {
+                // different cells, most of them just read: a new row for a cell that the bank holds
+                std::vector<int32_t> data;
+                while ((int64_t) data.size() < n_written) {
+                    const int32_t x = data.size() % 4 == 0 ? rng() % n_kv : std::max(pick[rng() % n_rows], 0);
+                    if (std::find(data.begin(), data.end(), x) == data.end()) {
+                        data.push_back(x);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
 using set_fa_vec_override_t   = void (*)(int, int);
 using clear_fa_vec_override_t = void (*)(void);
@@ -1334,6 +1441,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_kv_gather_rows(type, 128, 4, 300, 256,  1));
         test_cases.emplace_back(new test_kv_gather_rows(type, 128, 4, 9000, 2304, 3));
         test_cases.emplace_back(new test_kv_gather_rows(type, 64, 1, 17, 33, 5));
+    }
+    // fork
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_kv_gather_slots(type, 256, 9000, 2304, 4096,  4, false)); // one token
+        test_cases.emplace_back(new test_kv_gather_slots(type, 256, 9000, 9216, 4096, 16, false)); // more rows than the bank holds
+        test_cases.emplace_back(new test_kv_gather_slots(type, 256, 9000, 2304, 4096,  4, true));  // all of it is old at once
+        test_cases.emplace_back(new test_kv_gather_slots(type, 128,  300, 1000, 1024, 32, false)); // all cells fit, many are listed twice
+        test_cases.emplace_back(new test_kv_gather_slots(type, 128, 5000, 1000,   32, 64, false)); // one set
+        test_cases.emplace_back(new test_kv_gather_slots(type, 128, 5000, 3000,  608, 64, true));  // not a power of 2
     }
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {

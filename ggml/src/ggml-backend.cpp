@@ -1593,7 +1593,9 @@ static struct ggml_tensor * ggml_backend_sched_kv_gather(struct ggml_tensor * t)
 // fork: a cache in pinned host memory that the node reads a few rows of over the bus, a copy would move all of it
 // the backend refuses the op if it cannot read the memory, then the node runs on the CPU
 static bool ggml_backend_sched_reads_in_place(struct ggml_tensor * node, int j) {
-    if (j != 0 || ggml_backend_sched_kv_gather(node) != node) {
+    const char * id = ggml_internal_op_id(node);
+    const bool slots = id != NULL && strcmp(id, "ggml_internal_kv_gather_slots") == 0; // K and V
+    if (j > (slots ? 1 : 0) || (!slots && ggml_backend_sched_kv_gather(node) != node)) {
         return false;
     }
     const struct ggml_tensor * src = node->src[j]->view_src ? node->src[j]->view_src : node->src[j];

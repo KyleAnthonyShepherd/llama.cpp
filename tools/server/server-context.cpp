@@ -918,6 +918,12 @@ struct server_slot {
         SLT_INF(*this,
                 "       hot store = %10d expert slots or FFN weights now, n_ctx = %d\n",
                 llama_expert_hotstore_free_bytes(ctx_tgt, 0), llama_n_ctx(ctx_tgt));
+        uint64_t n_kv_device = 0, n_kv_host = 0;
+        if (llama_kv_slots_stats(ctx_tgt, &n_kv_device, &n_kv_host) && n_kv_device + n_kv_host > 0) { // fork
+            SLT_INF(*this,
+                "        KV slots = %10.1f %% of the attended rows were in VRAM, %.0f MiB came from host memory since the last request\n",
+                100.0*n_kv_device/(n_kv_device + n_kv_host), n_kv_host/1024.0/1024.0);
+        }
         SLT_INF(*this,
                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
                 llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);

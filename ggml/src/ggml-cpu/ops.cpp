@@ -12588,6 +12588,7 @@ static const struct {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
     { "ggml_internal_kv_gather_rows", ggml_compute_forward_kv_gather_rows }, // fork
+    { "ggml_internal_kv_gather_slots", ggml_compute_forward_kv_gather_slots }, // fork
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

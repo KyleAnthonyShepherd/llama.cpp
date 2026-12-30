@@ -77,6 +77,7 @@ public:
     size_t spilled_bytes(size_t budget) const override;
     bool spill_minor(size_t budget) override;
     bool main_in_host() const override;
+    bool slots_stats(uint64_t & n_bank, uint64_t & n_cache) const override; // fork
 
     // state write/load
 

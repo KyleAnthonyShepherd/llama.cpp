@@ -489,6 +489,9 @@ bool llama_context::spill_kv(size_t need_bytes) {
         return false;
     }
 
+    // the GPU may still use what goes away
+    synchronize();
+
     if (!memory->spill_layers()) {
         return false;
     }

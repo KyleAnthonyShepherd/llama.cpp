@@ -183,6 +183,14 @@ struct llama_memory_i {
         return false;
     }
 
+    // K/V slots: bytes of rows that the steps since the last call read from the device and from host memory, false if there are none
+    virtual bool slots_stats(uint64_t & n_bank, uint64_t & n_cache) const {
+        GGML_UNUSED(n_bank);
+        GGML_UNUSED(n_cache);
+
+        return false;
+    }
+
     virtual bool unspill_layers(bool force) {
         GGML_UNUSED(force);
 

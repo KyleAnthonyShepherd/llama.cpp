@@ -184,6 +184,20 @@ public:
     // changes when the K/V tensors are replaced (also the tensors of the shared source cache): a graph built on the old ones is stale
     uint32_t get_layout_id() const;
     bool     get_in_host() const; // fork
+    // fork: K/V slots, see llama-kv-cache-slots.inc
+    struct slot_tensors {
+        ggml_tensor * bank = nullptr;
+        ggml_tensor * tags = nullptr;
+    };
+    static constexpr uint32_t N_SLOTS_WRITTEN = 64; // most cells that the steps between two graphs with the slots may write
+
+    bool         slots_ready() const;
+    slot_tensors get_slots(int32_t il) const;
+    void         slots_note(const slot_info & sinfo);
+    void         slots_done();
+    void         set_input_slots(ggml_tensor * epoch, ggml_tensor * written) const;
+    bool         slots_stats(uint64_t & n_bank, uint64_t & n_cache) const override;
+
     bool     idx_raw_only() const; // fork: the cache of a k-pool indexer whose pooled keys are in a table, see llama-memory-hybrid-idx-table.inc
 
     bool get_has_shift() const;
@@ -370,6 +384,17 @@ private:
     // see the comment on the definition
     std::vector<ggml_backend_buffer_type_t> plan_placement(uint32_t n_cells, bool allow_back, bool force_back = false) const;
 
+    // fork: K/V slots, see llama-kv-cache-slots.inc
+    struct row_slots;
+    std::shared_ptr<row_slots> slots; // shared: the type is not complete here
+
+    static uint32_t slots_want(const llama_model & model, bool offload, bool v_trans, uint32_t n_stream, ggml_type type_k, ggml_type type_v, const layer_filter_cb & filter);
+    void   slots_init(uint32_t n_slots, bool no_alloc);
+    size_t slots_bytes() const;
+    bool   slots_alloc();
+    bool   slots_free();
+    void   slots_reset();
+
     // move every layer to n_cells cells in the buffer type bufts[i]; rolls back on failure
     bool relayout(uint32_t n_cells, const std::vector<ggml_backend_buffer_type_t> & bufts);
 
@@ -533,6 +558,8 @@ public:
     uint32_t get_size() const;
     uint32_t get_layout_id() const;
     bool     get_in_host() const; // fork
+    llama_kv_cache::slot_tensors get_slots(int32_t il) const { return kv->get_slots(il); } // fork
+    void     set_input_slots(ggml_tensor * epoch, ggml_tensor * written) const { kv->set_input_slots(epoch, written); } // fork
 
     // K/V cells of the banded attention for the current ubatch, 0 = dense. A sequence stored as cells c0 + pos
     // leaves order empty (the cells are viewed in place); otherwise order gets the cells sorted by position

@@ -59,3 +59,36 @@ static void ggml_compute_forward_kv_gather_rows(const ggml_compute_params * para
     _mm_sfence();
 #endif
 }
+
+// fork: internal op "ggml_internal_kv_gather_slots", the listed rows of K and of V with a bank of rows on the device
+//
+// src[0], src[1]: [n_embd_head, n_head_kv, n_kv] K and V
+// src[2]: I32 rows to read, a row outside of [0, n_kv) gives zeros
+// src[3]: [n_embd_head, n_head_kv, 2, n_slots] K and V of the rows the bank holds, zeros at the start
+// src[4]: I32 [4, n_slots + 1] tags: cell, slot, epoch; the last row counts the rows read from the bank and from the cache
+// src[5]: I64 [1] epoch, never 0. The bank is empty for a new one
+// src[6]: I32 cells whose rows are new since the last run of the op with this bank, -1 = none
+// dst:    [n_embd_head, n_head_kv, n_rows, 2]
+// The bank only changes where the bytes come from: this is the reference, it reads the cache
+static void ggml_compute_forward_kv_gather_slots(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * rows = dst->src[2];
+    const int64_t       n    = ggml_nelements(rows);
+
+    GGML_ASSERT(rows->type == GGML_TYPE_I32 && ggml_is_contiguous(rows) && ggml_is_contiguous(dst));
+    GGML_ASSERT(dst->ne[2] == n && dst->ne[3] == 2);
+
+    for (int j = 0; j < 2; ++j) {
+        const ggml_tensor * src = dst->src[j];
+        GGML_ASSERT(src->type == dst->type && src->nb[2] == dst->nb[2] && src->ne[3] == 1);
+
+        for (int64_t i = n*params->ith/params->nth; i < n*(params->ith + 1)/params->nth; ++i) {
+            const int32_t row = ((const int32_t *) rows->data)[i];
+            char * out = (char *) dst->data + j*dst->nb[3] + i*dst->nb[2];
+            if (row >= 0 && row < src->ne[2]) {
+                memcpy(out, (const char *) src->data + row*src->nb[2], dst->nb[2]);
+            } else {
+                memset(out, 0, dst->nb[2]);
+            }
+        }
+    }
+}

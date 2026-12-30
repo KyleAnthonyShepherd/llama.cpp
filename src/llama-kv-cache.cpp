@@ -65,6 +65,8 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+#include "llama-kv-cache-slots.inc" // fork: K/V slots, a bank of rows on the device for a cache in host memory
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -169,7 +171,9 @@ llama_kv_cache::llama_kv_cache(
     // fork: not those of a sparse attention indexer that is scored whole at each step. With the pooled keys in a table
     // of their own the graph reads a few raw keys per step, see llama-memory-hybrid-idx-table.inc
     const bool idx_scored = strcmp(name_tag, "idx_") == 0 && !(hparams.indexer_kpool > 0 && hparams.indexer_kpool_row == 1 && (type_k == GGML_TYPE_F16 || type_k == GGML_TYPE_F32));
-    int32_t n_kv_host_left = idx_scored ? 0 : std::max(0, model.kv_cpu_layers());
+    // with K/V slots all of the cache is in host memory, see llama-kv-cache-slots.inc
+    const uint32_t n_slots = other || reuse || share ? 0 : slots_want(model, offload, v_trans, n_stream, type_k, type_v, filter);
+    int32_t n_kv_host_left = idx_scored ? 0 : n_slots > 0 ? INT32_MAX : std::max(0, model.kv_cpu_layers());
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -321,6 +325,10 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
     }
 
+    if (strcmp(name_tag, "idx_") != 0) {
+        slots_init(n_slots, no_alloc); // fork
+    }
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         n_embd_head_k_all = other->n_embd_head_k_all;
@@ -457,6 +465,7 @@ void llama_kv_cache::clear(bool data) {
         v_cells[s].reset();
         v_heads[s] = 0;
     }
+    slots_reset(); // fork
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
@@ -763,6 +772,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
         ret[buft] += size;
     }
 
+    // fork
+    if (slots) {
+        for (const auto & [buft, size] : slots->bufs.memory_breakdown()) {
+            ret[buft] += size;
+        }
+    }
+
     return ret;
 }
 
@@ -894,6 +910,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     bool updated = false;
 
     auto * sched = lctx->get_sched();
+
+    if (do_shift || !sc_info.empty()) {
+        slots_reset(); // fork
+    }
 
     if (!sc_info.empty()) {
         assert(n_stream > 1 && "stream copy should never happen with a single stream");
@@ -2947,6 +2967,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 }
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+    slots_reset(); // fork
+
     auto & cells = v_cells[strm];
 
     // batch the scatter reads per contiguous run of destination indices
@@ -3160,6 +3182,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
 
 // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
 void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo) {
+    slots_reset(); // fork
+
     if (seq_id == -1) {
         clear(true);
         return;
@@ -3283,6 +3307,8 @@ llama_kv_cache_context::~llama_kv_cache_context() = default;
 bool llama_kv_cache_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
+    kv->slots_done(); // fork
+
     if (++i_cur >= ubatches.size()) {
         return false;
     }
@@ -3301,6 +3327,7 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->slots_note(sinfos[i_cur]); // fork
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 

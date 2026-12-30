@@ -168,6 +168,8 @@ bool llama_kv_cache::compact_resize(uint32_t n_new) {
             }
         }
 
+        slots_reset();
+
         std::vector<uint8_t> buf;
         for (auto & layer : layers) {
             for (ggml_tensor * t : { layer.k, layer.v }) {
@@ -293,6 +295,9 @@ bool llama_kv_cache::spill_layers() {
         return false;
     }
 
+    // the K/V slots are the part of a cache in host memory that the device has
+    const bool freed = slots_free();
+
     std::vector<ggml_backend_buffer_type_t> t(layers.size());
 
     bool spill = false;
@@ -306,7 +311,7 @@ bool llama_kv_cache::spill_layers() {
         }
     }
 
-    return spill && relayout(get_size(), t);
+    return (spill && relayout(get_size(), t)) || freed;
 }
 
 size_t llama_kv_cache::spilled_bytes(size_t budget) const {
@@ -319,6 +324,10 @@ size_t llama_kv_cache::spilled_bytes(size_t budget) const {
         if (layer.buft_dev && ggml_backend_buffer_get_type(layer.k->buffer) != layer.buft_dev) {
             res += ggml_nbytes(layer.k) + (layer.v ? ggml_nbytes(layer.v) : 0);
         }
+    }
+
+    if (slots && !slots_ready()) {
+        res += slots_bytes();
     }
 
     return res <= budget ? res : 0;
@@ -338,6 +347,10 @@ size_t llama_kv_cache::device_bytes() const {
 bool llama_kv_cache::unspill_layers(bool force) {
     if (other || n_stream != 1) {
         return false;
+    }
+
+    if (slots && !slots_ready() && !layers.empty()) {
+        return llama_dev_free_vram(model.dev_layer(layers[0].il)) >= slots_bytes() + model.kv_spill_margin() && slots_alloc();
     }
 
     const auto t = plan_placement(get_size(), true, force);
@@ -391,6 +404,7 @@ bool llama_kv_cache::relayout(uint32_t n_new, const std::vector<ggml_backend_buf
     }
 
     n_relayout++;
+    slots_reset();
 
     // simulated memory (no_alloc): only the sizes change, there is no data to move
     if (ctxs_bufs.no_alloc) {

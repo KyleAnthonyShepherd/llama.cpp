@@ -3082,7 +3082,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--kv-cpu-layers"}, "N",
         string_format("keep the KV cache of the first N layers that have one in host memory, to free VRAM for weights. "
             "Each step then streams the filled part of those caches to the GPU, or only the attended rows with Qwen4 sparse attention, "
-            "where 99 is the best value on a small card (default: %d)", params.kv_cpu_layers),
+            "which does this for all layers by itself if experts are in host memory (default: %d)", params.kv_cpu_layers),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("kv-cpu-layers must be non-negative");
