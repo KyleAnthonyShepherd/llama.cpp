@@ -457,6 +457,7 @@ bool llama_context::spill_kv(size_t need_bytes) {
     if (!memory->spill_layers()) {
         return false;
     }
+    kv_back_n_ctx = 0;
 
     reserve_worst_case_graph();
 
@@ -1234,7 +1235,7 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
     // the compute buffers gave VRAM back, take it into the hot store - unless the store owner still holds its large
     // buffers: it refits when it shrinks too, and each refit re-plants the store from host
     const bool owner_large = store_ctx && store_ctx != this && store_ctx->cparams.n_ubatch_gen > 0 &&
-        store_ctx->cparams.n_ubatch != store_ctx->cparams.n_ubatch_gen;
+        store_ctx->cparams.n_ubatch > store_ctx->cparams.n_ubatch_gen;
     if (!grow && refit && store_ctx && !owner_large) {
         store_ctx->kv_back_before_slots();
         store_ctx->refit_expert_hotstore(true);
@@ -1252,7 +1253,7 @@ bool llama_context::set_n_ubatch(uint32_t n_ubatch_new, bool refit) {
 
 bool llama_context::release_ubatch() {
     n_ubatch_failed = 0;
-    if (cparams.n_ubatch_gen == 0 || cparams.n_ubatch == cparams.n_ubatch_gen) {
+    if (cparams.n_ubatch_gen == 0 || cparams.n_ubatch <= cparams.n_ubatch_gen) {
         return false;
     }
     return set_n_ubatch(cparams.n_ubatch_gen, false);
@@ -1280,34 +1281,69 @@ void llama_context::kv_back_before_slots() {
         return;
     }
 
-    // asked at every generation step of a draft: only again when there is something new to give
-    const int hot_s_before = store_ctx->expert_hotstore->hot_s;
-    if (kv_back_n_ctx == cparams.n_ctx && kv_back_hot_s == hot_s_before) {
+    // asked at every generation step while a cache is out: only again when there is something new to give
+    const size_t held = store_ctx->expert_hotstore->hot_s*store_ctx->expert_hotstore->bytes_per_slot_total();
+    const size_t seen = vram_free() + held;
+    if (kv_back_n_ctx == cparams.n_ctx && (kv_back_failed >= 2 || seen <= kv_back_have + 16ull*1024ull*1024ull)) {
         return;
     }
-    kv_back_n_ctx = cparams.n_ctx;
-    kv_back_hot_s = hot_s_before;
-
-    // the placement needs the margin too, and the buffers are padded
-    const size_t keep = model.kv_spill_margin() + 8ull*1024ull*1024ull;
-    const size_t have = vram_free() + hot_s_before*store_ctx->expert_hotstore->bytes_per_slot_total();
-    const size_t need = have > keep ? memory->spilled_bytes(have - keep) : 0;
-    if (need == 0) {
-        return;
-    }
+    kv_back_failed = kv_back_n_ctx == cparams.n_ctx ? kv_back_failed : 0;
+    kv_back_n_ctx  = cparams.n_ctx;
+    kv_back_have   = seen;
 
     synchronize();
     store_ctx->synchronize();
 
-    store_ctx->free_expert_hotstore_bytes(need + keep);
-    const bool back = unspill_kv(true);
+    // the compute buffers stage a cache that is in host memory, they are smaller once it is back
+    const bool released = !sched_child && ctx_children.empty();
+    if (released) {
+        ggml_backend_sched_release_buffers(sched.get());
+    }
+
+    // the placement needs the margin too, the buffers are padded and those of a generation step come back
+    const size_t keep   = model.kv_spill_margin() + (released ? 72ull : 8ull)*1024ull*1024ull;
+    const size_t have   = vram_free() + held;
+    const size_t budget = have > keep ? have - keep : 0;
+
+    // the main cache is worth more than a smaller one that took its place
+    const bool   swapped = memory->spill_minor(budget);
+    const size_t need    = memory->spilled_bytes(swapped ? vram_free() + held - keep : budget);
+
+    const int hot_s_before = store_ctx->expert_hotstore->hot_s;
+    if (need > 0) {
+        store_ctx->free_expert_hotstore_bytes(need + keep);
+    }
+    const bool back = need > 0 && unspill_kv(true);
+    kv_back_failed += need > 0 && !back;
+    if (!back && (released || swapped)) {
+        reserve_worst_case_graph();
+    }
     if (store_ctx != this && store_ctx->expert_hotstore->hot_s != hot_s_before) {
         store_ctx->reserve_worst_case_graph();
     }
+    kv_back_have = vram_free() + store_ctx->expert_hotstore->hot_s*store_ctx->expert_hotstore->bytes_per_slot_total();
 
-    LLAMA_LOG_WARN("%s: %.1f MiB of the KV cache %s, hot expert slots %d -> %d, %.1f MiB free\n", __func__,
-            need/1024.0/1024.0, back ? "moved back to the device" : "stay in host memory",
+    LLAMA_LOG_WARN("%s: %.1f MiB of the KV cache moved back to the device, %.1f MiB stay in host memory, hot expert slots %d -> %d, %.1f MiB free\n",
+            __func__, back ? need/1024.0/1024.0 : 0.0, memory->spilled_bytes(SIZE_MAX)/1024.0/1024.0,
             hot_s_before, store_ctx->expert_hotstore->hot_s, vram_free()/1024.0/1024.0);
+}
+
+bool llama_context::kv_out() const {
+    return (memory && memory->spilled_bytes(SIZE_MAX) > 0) ||
+        (!expert_hotstore && ctx_sibling && ctx_sibling->memory && ctx_sibling->memory->spilled_bytes(SIZE_MAX) > 0);
+}
+
+uint32_t llama_context::ubatch_for(uint32_t n_tokens) const {
+    // LLAMA_UBATCH_STEP=N: the smallest size, 0 = always n_ubatch_gen
+    static const uint32_t n_min = getenv("LLAMA_UBATCH_STEP") ? (uint32_t) std::max(0, atoi(getenv("LLAMA_UBATCH_STEP"))) : 32;
+    if (n_min == 0) {
+        return cparams.n_ubatch_gen;
+    }
+    uint32_t n = n_min;
+    while (n < n_tokens) {
+        n *= 2;
+    }
+    return std::min(n, cparams.n_ubatch_gen);
 }
 
 bool llama_context::restore_ubatch() {
@@ -1317,20 +1353,33 @@ bool llama_context::restore_ubatch() {
     return grow_ubatch();
 }
 
-bool llama_context::grow_ubatch() {
-    for (uint32_t n = cparams.n_ubatch_max; n > cparams.n_ubatch_gen; n /= 2) {
-        if (n_ubatch_failed != 0 && n >= n_ubatch_failed) {
-            continue;
+bool llama_context::grow_ubatch(uint32_t n_tokens) {
+    const auto grow = [&]() {
+        for (uint32_t n = cparams.n_ubatch_max; n > cparams.n_ubatch_gen; n /= 2) {
+            if (n_ubatch_failed != 0 && n >= n_ubatch_failed) {
+                continue;
+            }
+            if (n <= cparams.n_ubatch) {
+                return false;
+            }
+            if (set_n_ubatch(n)) {
+                return true;
+            }
+            n_ubatch_failed = n;
         }
-        if (n <= cparams.n_ubatch) {
-            return false;
-        }
-        if (set_n_ubatch(n)) {
-            return true;
-        }
-        n_ubatch_failed = n;
+        return cparams.n_ubatch < cparams.n_ubatch_gen && set_n_ubatch(cparams.n_ubatch_gen);
+    };
+
+    bool res = grow();
+
+    // Each ubatch of a prompt uploads the experts once, so a small one costs seconds for every pass more, and the KV cache
+    // in host memory costs one copy per pass. It comes back when the generation starts
+    if (expert_hotstore && memory && cparams.n_ubatch < std::min(n_tokens, cparams.n_ubatch_max)/2 && spill_kv(SIZE_MAX)) {
+        LLAMA_LOG_WARN("%s: moved the KV cache to host memory for a prompt of %u tokens, the ubatch was %u\n", __func__, n_tokens, cparams.n_ubatch);
+        n_ubatch_failed = 0;
+        res = grow() || res;
     }
-    return false;
+    return res;
 }
 
 int32_t llama_context::refit_expert_hotstore(bool reserve) {

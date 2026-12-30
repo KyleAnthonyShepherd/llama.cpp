@@ -172,6 +172,12 @@ struct llama_memory_i {
         return 0;
     }
 
+    // move the smaller caches to host memory if that makes room for the main one, which is there and does not fit in budget
+    virtual bool spill_minor(size_t budget) {
+        (void) budget;
+        return false;
+    }
+
     virtual bool unspill_layers(bool force) {
         GGML_UNUSED(force);
 

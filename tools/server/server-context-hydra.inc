@@ -15,6 +15,20 @@
         const uint32_t n_cells = llama_seq_cells(ctx_tgt);
         const uint32_t n_need  = (uint32_t) (params_base.n_parallel + n_busy + n_heads);
 
+        // the memory of an MTP draft can count state cells too, although it holds no state (qwen4exp)
+        // Its buffers grow with the sequences and it has no hot store of its own, so the target's makes room
+        if (ctx_dft && ctx_dft != ctx_tgt && llama_seq_cells(ctx_dft) > 0 && llama_seq_cells(ctx_dft) < n_need) {
+            bool ok = llama_seq_reserve(ctx_dft, n_need);
+            for (size_t mib = 256; !ok && mib <= 1024; mib *= 2) {
+                llama_expert_hotstore_free_bytes(ctx_tgt, mib*1024*1024);
+                ok = llama_seq_reserve(ctx_dft, n_need);
+            }
+            if (!ok) {
+                SRV_WRN("hydra: no state cells in the draft context for %d heads\n", n_heads);
+                return false;
+            }
+        }
+
         if (n_cells == 0 || n_cells >= n_need) {
             return true;
         }
@@ -79,6 +93,9 @@
 
         const int64_t t_start = ggml_time_us();
         const bool ok = llama_seq_reserve(ctx_tgt, params_base.n_parallel);
+        if (ctx_dft && ctx_dft != ctx_tgt && llama_seq_cells(ctx_dft) > 0) {
+            llama_seq_reserve(ctx_dft, params_base.n_parallel);
+        }
 
         SRV_INF("hydra: %s the heads' state cells, %u -> %u cells in %.1f ms\n",
                 ok ? "gave back" : "FAILED to give back", n_cells, llama_seq_cells(ctx_tgt), (ggml_time_us() - t_start) / 1e3);

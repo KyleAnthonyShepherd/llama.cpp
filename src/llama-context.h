@@ -141,7 +141,8 @@ struct llama_context {
     // move the KV cache back from host memory, hot slots of this context or its target pay for it
     void kv_back_before_slots();
     uint32_t kv_back_n_ctx = 0; // what it was last tried with
-    int      kv_back_hot_s = -1;
+    size_t   kv_back_have  = 0;
+    int      kv_back_failed = 0; // tries at this size that took slots for nothing, two at most
 
     // size the compute buffers for n_ubatch_new; a growth takes VRAM from the expert hot store first, a shrink
     // gives it back unless refit is false. false when the buffers stay at the old size
@@ -152,7 +153,15 @@ struct llama_context {
     bool restore_ubatch();
 
     // switch to the largest ubatch that fits, from n_ubatch_max down by halves; false if none above n_ubatch_gen fits
-    bool grow_ubatch();
+    // n_tokens: of the batch that asks, 0 = not known. A long prompt can move the KV cache out for it
+    bool grow_ubatch(uint32_t n_tokens = 0);
+
+    // The ubatch below n_ubatch_gen that takes a generation step in one pass: one token per active sequence plus its draft.
+    // Used only while a KV cache of this context or its target is in host memory: the difference in buffers can bring it
+    // back, while a few hot slots more are not worth the switch at every turn
+    bool     kv_out() const;
+    uint32_t ubatch_for(uint32_t n_tokens) const;
+    bool     ubatch_prompt = true; // the last batch was not a generation step
     uint32_t n_ubatch_failed = 0; // smallest large ubatch that did not fit since the last generation step
 
     // smallest free memory of the GPUs this context uses, SIZE_MAX without a GPU

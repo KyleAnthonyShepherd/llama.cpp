@@ -75,6 +75,7 @@ public:
     bool spill_layers()    override;
     bool unspill_layers(bool force) override;
     size_t spilled_bytes(size_t budget) const override;
+    bool spill_minor(size_t budget) override;
 
     // state write/load
 

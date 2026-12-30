@@ -316,6 +316,17 @@ size_t llama_kv_cache::spilled_bytes(size_t budget) const {
     return res <= budget ? res : 0;
 }
 
+size_t llama_kv_cache::device_bytes() const {
+    size_t res = 0;
+    for (const auto & layer : layers) {
+        if (layer.buft_dev && ggml_backend_buffer_get_type(layer.k->buffer) == layer.buft_dev) {
+            res += ggml_nbytes(layer.k) + (layer.v ? ggml_nbytes(layer.v) : 0);
+        }
+    }
+
+    return res;
+}
+
 bool llama_kv_cache::unspill_layers(bool force) {
     if (other || n_stream != 1) {
         return false;

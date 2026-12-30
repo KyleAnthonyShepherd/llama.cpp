@@ -292,6 +292,15 @@ size_t llama_memory_hybrid_idx::spilled_bytes(size_t budget) const {
     return attn + (mem_idx ? mem_idx->spilled_bytes(budget - attn) : 0);
 }
 
+bool llama_memory_hybrid_idx::spill_minor(size_t budget) {
+    const size_t main = llama_memory_hybrid::spilled_bytes(SIZE_MAX);
+    if (!mem_idx || main <= budget || main > budget + mem_idx->device_bytes()) {
+        return false;
+    }
+
+    return mem_idx->spill_layers();
+}
+
 bool llama_memory_hybrid_idx::unspill_layers(bool force) {
     const bool attn = llama_memory_hybrid::unspill_layers(force);
     const bool idx  = mem_idx && mem_idx->unspill_layers(force);

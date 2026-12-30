@@ -2926,6 +2926,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// sequences that have a token in the batch
+static uint32_t balloc_n_seqs(const llama_batch_allocr & balloc, uint32_t n_seq_max) {
+    uint32_t n = 0;
+    for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max; ++s) {
+        n += balloc.seq_pos_min(s) >= 0;
+    }
+    return n;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -3030,14 +3039,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool     split_ok   = cparams.causal_attn && n_outputs_all < n_tokens_all && expert_hotstore && expert_hotstore->hot_s > 0;
     const uint32_t n_grow_min = std::max<uint32_t>(cparams.n_ubatch_gen, split_ok ? (uint32_t) llama_expert_tier_split_max() : 0);
     if (cparams.n_ubatch_gen > 0) {
+        // fork: a generation step goes below n_ubatch_gen, to the size of the step itself, see ubatch_for()
+        const bool gen_step = n_tokens_all <= cparams.n_ubatch_gen && n_outputs_all == n_tokens_all;
         if (n_tokens_all > n_grow_min && cparams.n_ubatch != cparams.n_ubatch_max) {
-            grow_ubatch();
-        } else if (n_tokens_all <= cparams.n_ubatch_gen && n_outputs_all == n_tokens_all && cparams.n_ubatch != cparams.n_ubatch_gen) {
+            grow_ubatch(n_tokens_all);
+        } else if (gen_step && (ubatch_prompt || cparams.n_ubatch > cparams.n_ubatch_gen)) {
             n_ubatch_failed = 0;
-            set_n_ubatch(cparams.n_ubatch_gen);
+            const uint32_t n = kv_out() ? ubatch_for(n_tokens_all) : cparams.n_ubatch_gen;
+            if (cparams.n_ubatch > n) {
+                set_n_ubatch(n);
+            }
+        } else if (cparams.n_ubatch > cparams.n_ubatch_gen && n_tokens_all <= cparams.n_ubatch_gen && balloc_n_seqs(*balloc, cparams.n_seq_max) > 1) {
+            // the first batch of hydra heads, right after a long prompt whose buffers would grow with the number of
+            // sequences that share cells (Qwen4: 1.4 GiB for 4 heads)
+            n_ubatch_failed = 0;
+            set_n_ubatch(kv_out() ? ubatch_for(n_tokens_all) : cparams.n_ubatch_gen);
+        } else if (gen_step && n_tokens_all > cparams.n_ubatch) {
+            set_n_ubatch(ubatch_for(n_tokens_all)); // more heads
+        } else if (n_tokens_all > 4*cparams.n_ubatch && cparams.n_ubatch < cparams.n_ubatch_gen) {
+            set_n_ubatch(cparams.n_ubatch_gen); // a shorter prompt runs in a few passes, a switch costs more
         }
+        ubatch_prompt = !gen_step;
         // fork: the small ubatch came back without a refit, see lend_ubatch()
-        if (n_tokens_all <= cparams.n_ubatch_gen && n_outputs_all == n_tokens_all) {
+        if (gen_step) {
             if (ubatch_lent) {
                 ubatch_lent     = false;
                 n_ubatch_failed = 0;

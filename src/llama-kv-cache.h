@@ -165,6 +165,9 @@ public:
     bool unspill_layers(bool force) override;
     size_t spilled_bytes(size_t budget) const override;
 
+    // bytes of the layers that spill_layers() would move now
+    size_t device_bytes() const;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
