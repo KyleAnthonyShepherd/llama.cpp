@@ -96,6 +96,20 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
 #endif // GGML_USE_HIP
 }
 
+// fork: the shape with a kernel that reads K/V through kv_rows without a bias: 256 values per head, 8 Q heads per K/V head
+bool ggml_cuda_flash_attn_ext_tile_has_kv_rows(const ggml_tensor * dst) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    float logit_softcap = 0.0f;
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    return mask && logit_softcap == 0.0f && !ggml_flash_attn_ext_bias_is_indexed(dst) && (Q->ne[2]/K->ne[2]) % 8 == 0 &&
+        K->ne[0] == 256 && V->ne[0] == 256 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+}
+
 // Whether the tile kernel is preferred over the vector and WMMA kernels for quantized K/V data, the caller checks the GPU.
 bool ggml_cuda_flash_attn_ext_tile_shall_use_quant(const int cc, const ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];

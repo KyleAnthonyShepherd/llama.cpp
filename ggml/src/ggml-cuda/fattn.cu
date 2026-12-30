@@ -1041,6 +1041,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
+    // fork: without tensor cores the tile kernel reads K/V through kv_rows, it is compiled for one shape (Qwen4, Qwen3.5 MoE)
+    // a mask over the whole cache makes the cost of a prompt grow with the square of its length
+    if (kv_rows && GGML_CUDA_CC_IS_NVIDIA(cc) && !turing_mma_available(cc) && !volta_mma_available(cc) && ggml_cuda_flash_attn_ext_tile_has_kv_rows(dst)) {
+        return gqa_opt_applies ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
+    }
+
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
