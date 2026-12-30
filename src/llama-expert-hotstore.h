@@ -20,8 +20,8 @@ struct llama_expert_hotstore {
     int n_layers;
     int n_experts;
     int hot_s;
-    // the slot count the store was asked for at load. resize() never goes above it: the
-    // fitter already weighed that number against everything else on the device.
+    // the slot count the store was asked for at load, resize() never goes above it. All experts if
+    // the count was fitted (-ehs -1): the fit assumed larger compute buffers than a generation step has.
     int hot_s_max;
 
     // No reserved slices. A cold draw lands on a real slot and its contribution is removed by

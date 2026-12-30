@@ -839,6 +839,9 @@ llama_context::llama_context(
             params.expert_hyst, params.expert_dwell, pool_shared);
         expert_hotstore->layer_visits = layer_visits;
         expert_hotstore->heat         = expert_heatmap.get();
+        if (params.expert_hot_s_grow) {
+            expert_hotstore->hot_s_max = hparams.n_expert; // fork
+        }
         if (looped) {
             LLAMA_LOG_INFO("%s: expert hot store: layers repeat, %s slots, re-sync every %d tokens\n", __func__,
                     pool_shared ? "pooled" : "per-layer", sync_period);
@@ -5521,6 +5524,7 @@ llama_context_params llama_context_default_params() {
         /*.expert_heat_decay           =*/ 0.999f,
         /*.expert_heat_log_period      =*/ 0,
         /*.expert_hot_s                =*/ 0,
+        /*.expert_hot_s_grow           =*/ false,
         /*.expert_hyst                 =*/ 1.3f,
         /*.expert_dwell                =*/ 0,
         /*.expert_cache_force         =*/ false,
