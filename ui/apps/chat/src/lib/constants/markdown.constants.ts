@@ -10,6 +10,13 @@ export const MARKDOWN_DATA_ATTRS = {
 	ORIGINAL_SRC: 'data-original-src'
 } as const;
 
+/** The least time between two renders of a reply that streams. */
+export const MARKDOWN_UPDATE_MIN_INTERVAL_MS = 100;
+/** The next render waits until this many times the last one's cost has passed: a quarter of the time at most. */
+export const MARKDOWN_UPDATE_COST_FACTOR = 4;
+/** However slow a render is, the text is never further behind than this. */
+export const MARKDOWN_UPDATE_MAX_WAIT_MS = 1000;
+
 /** Markdown structural markers used by `looksLikeMarkdown`. Inline / line-level. */
 export const MARKDOWN = {
 	ATX_HEADING_REGEX: /^#{1,6}\s+\S/,
