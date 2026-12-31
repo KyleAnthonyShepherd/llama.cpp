@@ -38,12 +38,15 @@
 namespace {
 
 // ffmpeg 5.1 added -fps_mode, later versions removed -vsync
-// version: as ffprobe reports it, for example "4.4.2-0ubuntu0.22.04.1", "n6.1", or "N-112233-g..." for a git build
+// version: as ffprobe reports it, for example "4.4.2-0ubuntu0.22.04.1", "n6.1", "N-112233-g..." or "2021-12-20-git-..." for a git build
 static bool ffmpeg_has_fps_mode(const char * version) {
     int major = 0;
     int minor = 0;
     if (sscanf(version[0] == 'n' ? version + 1 : version, "%d.%d", &major, &minor) < 1) {
         return true;
+    }
+    if (major >= 2000) {
+        return major >= 2023; // build date; -fps_mode is from 2022 and -vsync still worked in 2023
     }
     return major > 5 || (major == 5 && minor >= 1);
 }
@@ -187,7 +190,7 @@ struct ffmpeg_video {
             ffprobe_bin.c_str(),
             "-v", "quiet",
             "-show_program_version",
-            "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation",
+            "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data_list", // for the rotation; ffprobe before 5.1 rejects "stream_side_data"
             "-select_streams", "v:0",
             "-of", "default=noprint_wrappers=1",
         };
@@ -248,7 +251,7 @@ struct ffmpeg_video {
                 }
             } else if (strcmp(key, "rotation") == 0) {
                 rotation = atoi(val);
-            } else if (strcmp(key, "version") == 0) {
+            } else if (strcmp(key, "version") == 0 && info.width == 0) { // side data after the stream can also have a "version"
                 has_fps_mode = ffmpeg_has_fps_mode(val);
             }
         }
@@ -410,7 +413,7 @@ void * ffmpeg_open(void * user_data, const char * path, const unsigned char * bu
         v->path = path;
     }
     if (!v->probe(*info)) {
-        LOG_ERR("%s: ffprobe failed for '%s' (is ffprobe in PATH?)\n", __func__, v->is_buf_input() ? "<buffer>" : v->path.c_str());
+        LOG_ERR("%s: ffprobe found no video stream in '%s' (not a video, or ffprobe is missing or too old)\n", __func__, v->is_buf_input() ? "<buffer>" : v->path.c_str());
         return nullptr;
     }
     return v.release();
