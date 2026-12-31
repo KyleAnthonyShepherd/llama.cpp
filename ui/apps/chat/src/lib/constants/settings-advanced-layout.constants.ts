@@ -102,7 +102,11 @@ const SETTINGS_ADVANCED_LAYOUT: SettingsLayoutSection[] = [
 				title: 'Attachments'
 			},
 			{
-				keys: [SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS, SETTINGS_KEYS.DISABLE_AUTO_SCROLL],
+				keys: [
+					SETTINGS_KEYS.SHOW_WORK_IN_PROGRESS,
+					SETTINGS_KEYS.REDUCE_EFFECTS,
+					SETTINGS_KEYS.DISABLE_AUTO_SCROLL
+				],
 				title: 'While generating'
 			},
 			{

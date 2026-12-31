@@ -328,6 +328,13 @@ export const SETTINGS_REGISTRY: SettingsSectionEntry[] = [
 			},
 			{
 				defaultValue: false,
+				help: 'Draw panels solid instead of blurring what is behind them, and stop the shimmering text. Saves graphics work, which helps on a laptop that also runs the model.',
+				key: SETTINGS_KEYS.REDUCE_EFFECTS,
+				label: 'Reduce effects',
+				type: SettingsFieldType.CHECKBOX
+			},
+			{
+				defaultValue: false,
 				help: 'Stop the view from following new content while messages stream, so you control the viewport position yourself.',
 				key: SETTINGS_KEYS.DISABLE_AUTO_SCROLL,
 				label: 'Disable automatic scroll',

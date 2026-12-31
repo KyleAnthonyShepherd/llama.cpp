@@ -120,6 +120,8 @@ export const UI_DATA_ATTRS = {
 	/** The file path of a mention badge, and of the attachment a mention added. */
 	MENTION_PATH: 'data-mention-path',
 	PICKER_INDEX: 'data-picker-index',
+	/** On <html> while the "Reduce effects" setting is on. */
+	REDUCE_EFFECTS: 'data-reduce-effects',
 	RESULT_INDEX: 'data-result-index',
 	THUMBNAIL_INDEX: 'data-thumbnail-index'
 } as const;

@@ -26,7 +26,8 @@
 		ROUTES,
 		SETTINGS_KEYS,
 		THEME_COLOR_OWNERS,
-		TOOLTIP_DELAY_DURATION
+		TOOLTIP_DELAY_DURATION,
+		UI_DATA_ATTRS
 	} from '#lib/constants/index.ts';
 	import { MimeTypeApplication } from '#lib/enums/index.ts';
 	import { useAppOpen } from '#lib/hooks/use-app-open.svelte.ts';
@@ -255,6 +256,13 @@
 
 		// read once the theme class is on the page
 		requestAnimationFrame(() => syncThemeColor(THEME_COLOR_OWNERS.DESKTOP_APP));
+	});
+
+	$effect(() => {
+		document.documentElement.toggleAttribute(
+			UI_DATA_ATTRS.REDUCE_EFFECTS,
+			Boolean(settingsStore.config[SETTINGS_KEYS.REDUCE_EFFECTS])
+		);
 	});
 
 	$effect(() => {

@@ -494,3 +494,36 @@ html[data-app-open='opening'] .app-open-fade {
 		animation: none;
 	}
 }
+
+/*
+ * The "Reduce effects" setting. A blurred backdrop is drawn again whenever something behind it
+ * changes, which a streaming reply or a spinner does all the time. Panels get the color their
+ * translucent fill has over the page, so text does not show through them.
+ */
+html[data-reduce-effects] {
+	--surface-glass: color-mix(in oklch, var(--neutral-0) 80%, var(--surface-page));
+	--float-panel-background: color-mix(in oklch, var(--surface-raised) 86%, var(--surface-page));
+	--sidebar-background: color-mix(in oklch, var(--surface-muted) 60%, var(--surface-page));
+
+	&.dark {
+		--surface-glass: color-mix(in oklch, var(--neutral-800) 75%, var(--surface-page));
+		--float-panel-background-modal: var(--surface-page);
+	}
+
+	*,
+	*::before,
+	*::after,
+	*::backdrop {
+		backdrop-filter: none !important;
+	}
+
+	.shimmer-text,
+	.animate-pulse {
+		animation: none !important;
+	}
+
+	/* a spinner still says that something runs, in eight steps a turn */
+	.animate-spin {
+		animation-timing-function: steps(8) !important;
+	}
+}

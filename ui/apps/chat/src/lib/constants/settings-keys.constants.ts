@@ -51,6 +51,7 @@ export const SETTINGS_KEYS = {
 	REPEAT_PENALTY: 'repeat_penalty',
 	RESPONSE_PREFILL: 'responsePrefill',
 	SAMPLERS: 'samplers',
+	REDUCE_EFFECTS: 'reduceEffects',
 	SEARCH_HUGGING_FACE_MODELS: 'searchHuggingFaceModels',
 	SEND_ON_ENTER: 'sendOnEnter',
 	SHOW_ADVANCED_SETTINGS: 'showAdvancedSettings',
