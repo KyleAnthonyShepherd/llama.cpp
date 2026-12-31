@@ -167,3 +167,23 @@ Checks:
 - 157 models on the CPU; qwen4exp on the GPU with the slots forced, banks of 32, 64 and 8,192 rows; Linux with fatal warnings, nvcc for sm_75.
 
 The home server has not run it. Phase 6 is open.
+
+## 9. Short chats were slower than before (2026-12-30)
+
+Kyle saw fewer t/s in short chats without tools than with master. "what is an angora rabbit", new chats, laptop's own card: 51.6 ms per step on c3df219a9 against 55.5, although the new build had 6 expert slots more. Three causes:
+
+- **The CPU stored the new rows.** `set_rows` into host memory runs on the CPU, so the GPU stopped in each attention layer. Now the op `ggml_internal_kv_store_rows` lets the GPU write K, V and the raw indexer keys into pinned memory itself, in graphs that read the cache in place. ~1 ms per step.
+- **The buffers changed size in the middle of the first reply.** `llama_ubatch_settle()` does that at the end of the load.
+- **The hot store took the driver's figure for free VRAM,** on Windows a budget of 5,130 of 6,144 MiB. It now takes the card's own, as the KV code does, and keeps `-fitt` free. Windows refuses the last ~280 MiB of the card: that is measured once at load (`llama_dev_probe_vram()`) and does not count as free, so all of `-fitt` can be allocated. With only what one refused buffer had told (~185 MiB) the first request aborted, a 4 MiB cuBLAS workspace had no room.
+
+| laptop's own card | before | now |
+|---|---|---|
+| new chat, expert slots | 24 (master), 29-30 | 34 |
+| first question after a start, ms per step | 53.1 (master) | 50-51 |
+| later new chats | 51.6 (master) | 47-48 |
+
+Same chats as in section 8, laptop's own card, `LLAMA_KV_SLOTS=0` (one run) against slots (two runs): 4k 51.5 / 50.5, 16k 53.4 / 52.7, 48k 62.1 / 58.0, 100k 86.9 / 65.7. Slots 28-0 against 34-29.
+
+Note on section 8: "simulated 1660 Ti" hid 450 MiB from the KV code only. The number of expert slots there is that of the laptop's budget.
+
+Checks: the byte check of section 8 also compares each row that the GPU stored: 21,000 stores and 7,000 reads through all events, no difference. The events, an image and a lease on the laptop's own card with the store at its new size: no failed allocation after the load.
