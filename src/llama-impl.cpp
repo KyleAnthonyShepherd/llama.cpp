@@ -221,3 +221,13 @@ size_t llama_dev_free_vram(ggml_backend_dev_t dev) {
 
     return free;
 }
+
+void llama_dev_probe_vram(ggml_backend_dev_t dev) {
+    typedef void (*probe_vram_t)(ggml_backend_dev_t dev);
+
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+
+    if (auto probe_vram = reg ? (probe_vram_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_probe_vram") : nullptr) {
+        probe_vram(dev);
+    }
+}

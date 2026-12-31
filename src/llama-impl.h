@@ -102,6 +102,9 @@ void replace_all(std::string & s, const std::string & search, const std::string 
 // free memory of a device, see llama-impl.cpp
 size_t llama_dev_free_vram(ggml_backend_dev_t dev);
 
+// measure how much of the card's free VRAM the driver refuses, at a time when nothing else allocates. llama_dev_free_vram() leaves it out
+void llama_dev_probe_vram(ggml_backend_dev_t dev);
+
 // TODO: rename to llama_format ?
 LLAMA_ATTRIBUTE_FORMAT(1, 2)
 std::string format(const char * fmt, ...);

@@ -23,6 +23,8 @@ struct llama_expert_hotstore {
     // the slot count the store was asked for at load, resize() never goes above it. All experts if
     // the count was fitted (-ehs -1): the fit assumed larger compute buffers than a generation step has.
     int hot_s_max;
+    // VRAM that a refit leaves to other programs, 0 = the margin of the KV cache
+    size_t vram_margin = 0;
 
     // No reserved slices. A cold draw lands on a real slot and its contribution is removed by
     // the mask llama_expert_tier_build() applies to the hot output, so no slot has to hold

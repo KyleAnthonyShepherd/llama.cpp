@@ -1772,8 +1772,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.expert_hot_s = n_expert_hot_s > 0 ? n_expert_hot_s : 0;
         cparams.expert_hot_s = params.expert_hot_s;
         // fork: the fit weighed it against the buffers of n_ubatch_gen, a generation step needs less
-        params.expert_hot_s_grow  = true;
-        cparams.expert_hot_s_grow = true;
+        if (params.expert_hot_margin == 0) {
+            params.expert_hot_margin = std::max<size_t>(1, params.fit_params_target[0]);
+        }
+        cparams.expert_hot_margin = params.expert_hot_margin;
         if (params.expert_hot_s > 0) {
             for (auto & o : params.tensor_buft_overrides) {
                 if (o.pattern == nullptr) {
@@ -2316,7 +2318,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.expert_heat_decay      = params.expert_heat_decay;
     cparams.expert_heat_log_period = params.expert_heat_log_period;
     cparams.expert_hot_s           = params.expert_hot_s;
-    cparams.expert_hot_s_grow      = params.expert_hot_s_grow; // fork
+    cparams.expert_hot_margin      = params.expert_hot_margin; // fork
     cparams.expert_hyst            = params.expert_hyst;
     cparams.expert_dwell           = params.expert_dwell;
     cparams.expert_cache_force      = params.expert_cache_force;

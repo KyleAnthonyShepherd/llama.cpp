@@ -9,6 +9,36 @@ static size_t ggml_backend_cuda_device_free_vram(ggml_backend_dev_t dev) {
     return ggml_cuda_free_vram(ctx->device);
 }
 
+// Find out how much of the free VRAM the driver refuses: a refusal of a large buffer only says that it is at least so much.
+// Ask for all of the rest in steps of 32 MiB until it is granted. Only WDDM keeps some back
+static void ggml_backend_cuda_device_probe_vram(ggml_backend_dev_t dev) {
+#ifdef _WIN32
+    const auto * ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    ggml_cuda_set_device(ctx->device);
+
+    const size_t step  = 32ull*1024*1024;
+    auto       & kept  = ggml_cuda_refused_free[ctx->device];
+    const size_t first = kept.load();
+    for (int i = 0; i < 32; ++i) {
+        const size_t size = ggml_cuda_free_vram(ctx->device);
+        if (size <= step) {
+            break;
+        }
+        void * ptr = nullptr;
+        if (cudaMalloc(&ptr, size - step/2) == cudaSuccess) {
+            cudaFree(ptr);
+            break;
+        }
+        (void) cudaGetLastError();
+        kept += step;
+    }
+    GGML_LOG_INFO("%s: device %d: the driver keeps %.0f MiB of the free VRAM back (%.0f MiB before the test)\n", __func__,
+            ctx->device, kept.load()/1024.0/1024.0, first/1024.0/1024.0);
+#else
+    GGML_UNUSED(dev);
+#endif
+}
+
 // scratch pools of a backend, see ggml_cuda_pool. For a caller that shares the device with
 // something else and must know, or bound, what a graph compute takes outside its buffers
 

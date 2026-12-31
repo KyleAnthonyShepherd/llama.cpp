@@ -675,8 +675,8 @@ bool llama_context::shrink_expert_hotstore(size_t n_bytes) {
         return false;
     }
 
-    size_t free_mem = 0, total_mem = 0;
-    ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+    // the card's own figure: on Windows the driver's is a budget of ~5 of 6 GB
+    const size_t free_mem = llama_dev_free_vram(dev);
 
     if (n_bytes <= free_mem) {
         return false;
@@ -1394,6 +1394,15 @@ uint32_t llama_context::ubatch_for(uint32_t n_tokens) const {
     return std::min(n, cparams.n_ubatch_gen);
 }
 
+void llama_context::settle_ubatch() {
+    // what the first step would allocate on the way, before the store takes the room
+    backend_prewarm();
+
+    if (cparams.n_ubatch_gen > 0 && memory && memory->main_in_host() && cparams.n_ubatch > ubatch_for(1)) {
+        set_n_ubatch(ubatch_for(1));
+    }
+}
+
 bool llama_context::restore_ubatch() {
     if (cparams.n_ubatch_gen == 0 || cparams.n_ubatch == cparams.n_ubatch_max) {
         return false;
@@ -1434,6 +1443,12 @@ bool llama_context::grow_ubatch(uint32_t n_tokens) {
 }
 
 int32_t llama_context::refit_expert_hotstore(bool reserve) {
+    if (expert_hotstore && expert_hotstore->vram_margin > 0 && !vram_probed && backend_gpu()) {
+        vram_probed = true;
+        synchronize();
+        llama_dev_probe_vram(ggml_backend_get_device(backend_gpu()));
+    }
+
     if (weight_tier) {
         const int    before = weight_tier->n_resident();
         const size_t have   = vram_free() + weight_tier->bytes(before);
@@ -1468,8 +1483,8 @@ int32_t llama_context::refit_expert_hotstore(bool reserve) {
         return expert_hotstore->hot_s;
     }
 
-    size_t free_mem = 0, total_mem = 0;
-    ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+    // the card's own figure: on Windows the driver's is a budget of ~5 of 6 GB
+    const size_t free_mem = llama_dev_free_vram(dev);
 
     // resize() frees the old store before it allocates the new one, so what it already
     // holds counts as available on top of what the device reports free
@@ -1483,7 +1498,10 @@ int32_t llama_context::refit_expert_hotstore(bool reserve) {
     // measure it rather than guessing at the size. The margin is the one a growing KV cache keeps (--kv-spill-margin,
     // includes model.vram_reserve): on Linux a store filled to within a few MiB leaves no room for the CUDA graphs
     // and pool blocks of the first decode after an image encode, and the driver fails hard instead of paging
-    const size_t vram_reserve = std::max<size_t>(16ull*1024ull*1024ull, model.kv_spill_margin()) + ctx_grow_need + graph_oom_hold();
+    // A fitted store keeps the margin of the fit (-fitt) instead, free to allocate: llama_dev_free_vram() has already left out
+    // what the driver refuses. A step that finds no memory for a pool block or a CUDA graph aborts
+    const size_t margin = std::max(expert_hotstore->vram_margin, std::max<size_t>(16ull*1024ull*1024ull, model.kv_spill_margin()));
+    const size_t vram_reserve = margin + ctx_grow_need + graph_oom_hold();
 
     have = have > vram_reserve ? have - vram_reserve : 0;
 

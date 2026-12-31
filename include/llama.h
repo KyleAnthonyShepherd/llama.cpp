@@ -450,7 +450,7 @@ extern "C" {
         float expert_heat_decay;      // expert heatmap decay per update
         int   expert_heat_log_period; // expert heatmap log interval
         int   expert_hot_s;           // number of top-S expert slots for GPU hot store
-        bool  expert_hot_s_grow;      // fork: take more slots than that when there is room
+        size_t expert_hot_margin;     // fork: > 0 = expert_hot_s was fitted, take more slots when there is room but keep this many bytes of VRAM free
         float expert_hyst;            // hysteresis ratio for slot swaps
         int   expert_dwell;           // min updates a resident slot keeps before swap
         bool  expert_cache_force;      // bypass the CUDA-only hot store guard

@@ -4725,6 +4725,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_clear_async") == 0) { // fork
         return (void *)ggml_backend_cuda_clear_async;
     }
+    if (strcmp(name, "ggml_backend_dev_probe_vram") == 0) { // fork
+        return (void *)ggml_backend_cuda_device_probe_vram;
+    }
     if (strcmp(name, "ggml_backend_dev_free_vram") == 0) {
         return (void *)ggml_backend_cuda_device_free_vram;
     }

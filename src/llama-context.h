@@ -152,6 +152,10 @@ struct llama_context {
     bool release_ubatch();
     bool restore_ubatch();
 
+    // with a cache in host memory for good: the buffers of a generation step now, not in the middle of the first reply
+    void settle_ubatch();
+    bool vram_probed = false; // see llama_dev_probe_vram()
+
     // switch to the largest ubatch that fits, from n_ubatch_max down by halves; false if none above n_ubatch_gen fits
     // n_tokens: of the batch that asks, 0 = not known. A long prompt can move the KV cache out for it
     bool grow_ubatch(uint32_t n_tokens = 0);

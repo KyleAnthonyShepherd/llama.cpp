@@ -170,6 +170,10 @@ LLAMA_API bool llama_kv_slots_stats(struct llama_context * ctx, uint64_t * n_dev
 // not take the VRAM back. Pair it with llama_ubatch_restore(), before llama_expert_hotstore_refit().
 // Release a draft context before its target, restore it after. Returns whether the size changed.
 LLAMA_API bool llama_ubatch_release(struct llama_context * ctx);
+
+// After a load: take the compute buffers down to those of a generation step if the first reply would do that. A draft context
+// before its target
+LLAMA_API void llama_ubatch_settle(struct llama_context * ctx);
 LLAMA_API bool llama_ubatch_restore(struct llama_context * ctx);
 
 // Move KV layers that a growing cache spilled to host memory (see llama_model_params::kv_spill_margin)

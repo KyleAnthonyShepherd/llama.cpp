@@ -276,11 +276,8 @@ bool llama_expert_hotstore::allocate(ggml_backend_buffer_type_t gpu_buft) {
         return false;
     }
 
-    size_t free_mem = 0, total_mem = 0;
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(gpu_buft);
-    if (dev) {
-        ggml_backend_dev_memory(dev, &free_mem, &total_mem);
-    }
+    const size_t free_mem = dev ? llama_dev_free_vram(dev) : 0;
     if (dev && free_mem < need) {
         throw std::runtime_error(format("%s: not enough memory to allocate the GPU hot store of %d slots (%zu MiB needed, %zu MiB free on %s)", 
             __func__, hot_s, need / (1024 * 1024), free_mem / (1024 * 1024),

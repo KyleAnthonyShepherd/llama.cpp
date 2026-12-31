@@ -1619,6 +1619,9 @@ private:
                     SRV_TRC("[mtmd]   %s: %.2f MiB\n", dev ? ggml_backend_dev_name(dev) : "(none)", size / (1024.0 * 1024.0)); // fork: an entry can have no device
                 }
                 GGML_ASSERT(!params_base.fit_params_target.empty());
+                if (params_base.expert_hot_s == -1) {
+                    params_base.expert_hot_margin = std::max<size_t>(1, params_base.fit_params_target[0]); // fork: without what is loaded by then
+                }
                 for (auto & [dev, size] : mmproj_mem) {
                     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
                         if (ggml_backend_dev_get(i) == dev) {
@@ -1942,6 +1945,13 @@ private:
             SRV_INF("the expert hot store serves batches up to %d tokens (op-offload threshold %d)\n",
                     n_tier, params_base.op_offload_min_batch);
         }
+
+        // fork: the fit at load went by the driver's figure and the buffers of -ubg
+        if (ctx_dft && ctx_dft != ctx_tgt) {
+            llama_ubatch_settle(ctx_dft);
+        }
+        llama_ubatch_settle(ctx_tgt);
+        llama_expert_hotstore_refit(ctx_tgt);
 
         // all heads generating are one batch of n_heads x (1 + draft) tokens. The expert hot store serves batches up to
         // 32 tokens by default, so widen it to that batch where the device has an MMQ path for the weights
