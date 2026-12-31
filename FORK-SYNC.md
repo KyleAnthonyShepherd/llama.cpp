@@ -52,4 +52,4 @@ Three causes, in order of cost: fork code written inline in upstream's busiest f
    - every flag the README names still exists in `common/arg.cpp`
    - a real model with Kyle's launch line (the hot store, MTP and growth paths only run there)
 8. Web UI: build from source (`-DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF`, Node on `PATH`; with Node 22 also `npm_config_legacy_peer_deps=true`), run `svelte-check` in the staged copy under the build folder, and move the fallback release pin in `scripts/ui-assets.cmake` to the release of this sync.
-9. Update the README's fork section, including "What upstream now does itself".
+9. Update the README's fork section: the upstream commit and release at its top, and take out what upstream does itself by now.

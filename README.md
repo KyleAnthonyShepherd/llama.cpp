@@ -1,26 +1,61 @@
 # llama.cpp
 
 > [!WARNING]
-> **This is Kyle Shepherd's personal fork** ([KyleAnthonyShepherd/llama.cpp](https://github.com/KyleAnthonyShepherd/llama.cpp)). This README describes branch `master`. It is tuned for one laptop (RTX 3060 Laptop 6 GB on PCIe 4.0 x8, i9-11900H, 64 GB DDR4, Windows) and a home server (GTX 1660 Ti 6 GB, 32 GB, Ubuntu): MoE models much larger than VRAM, with the experts in system RAM. The models it is tuned for: Qwen3.6-35B-A3B (daily driver), Qwen4-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini, Qwen3.5-4B, LFM3-VL and Ternary Bonsai 27B / 2.5. It is not meant for upstream as a whole. Most features below are off unless their flag is given, so a plain command line behaves like upstream.
+> **This is Kyle Shepherd's personal fork** ([KyleAnthonyShepherd/llama.cpp](https://github.com/KyleAnthonyShepherd/llama.cpp)). This README describes branch `master`. It is tuned for one laptop (RTX 3060 Laptop 6 GB on PCIe 4.0 x8, i9-11900H, 64 GB DDR4, Windows) and a home server (GTX 1660 Ti 6 GB, 32 GB, Ubuntu): MoE models much larger than VRAM, with the experts in system RAM. The daily driver is **Qwen4-35B-A3B**, see [below](#qwen4-35b-a3b-the-daily-driver). Also tuned for: Qwen3.6-35B-A3B, Gemma 4 26B-A4B, Inkling 2 Mini, Qwen3.5-4B, LFM3-VL and Ternary Bonsai. It is not meant for upstream as a whole. Most features below are off unless their flag is given. The exception is Qwen4 with its experts in RAM: its KV cache works differently here without any flag.
 
 ## How this fork differs from upstream
 
-Layers, oldest first:
+What it is made of:
 
 1. **Upstream** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) `master` as of 2026-12-19 (`055a5ff6d`, release `b13523`), merged in by the December sync. `PLAN-upstream-sync-2026-12.md` lists every conflict and how it was settled.
-2. **PrismML** [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp) branch `prism` (prism-v7): the low-bit formats Q1_0, PQ2_0 and PTQ1_0 with CPU, CUDA, HIP and Metal kernels, the Hadamard weight fold, K-cache mean centering (`--kv-mean-center`, `tools/kv-mean-center`), dspark drafter fixes, and their release CI. Their own notes are in the box below.
-3. **Expert cache** from Miltos22's upstream PR [#26563](https://github.com/ggml-org/llama.cpp/pull/26563): keeps the hottest MoE experts in VRAM (`-ehs N` / `--expert-hot-s`, `-ehs -1` fits it automatically). This fork grew it into the "hot store" described below.
-4. **This fork's own work**, listed next. The `PLAN-*.md` files at the root hold the design, the measurements and the decisions behind each change; the tables name the plan to read.
+2. **This fork's own work**, listed next. The `PLAN-*.md` files at the root hold the design, the measurements and the decisions behind each change; the tables name the plan to read.
+3. **Expert cache** from Miltos22's upstream PR [#26563](https://github.com/ggml-org/llama.cpp/pull/26563): keeps the hottest MoE experts in VRAM. This fork grew it into the "hot store" described below.
+4. **Low-bit formats** from PrismML's fork, for the [Bonsai models](#bonsai-models-and-the-prismml-formats).
 
-### What upstream now does itself
+### Qwen4-35B-A3B, the daily driver
 
-Some things the fork carried early are upstream now; the fork uses upstream's version of each:
+The card has 6 GB. 2.4 GB of weights are always in VRAM, the experts (18.5 GB) and the KV cache are in RAM, and a 20 GB n-gram table stays on disk, read on demand. What is left of the VRAM holds what the next step is likely to need:
 
-- the PTQ1_0 type (same block layout and type id 143 as PrismML's; PQ2_0 stays fork-only)
-- Inkling 2 (text and vision), DSpark, DFlash2 and LiliCorr drafters. The fork's own Inkling graph is gone: its banded attention and fused relative bias are replaced by upstream's indexed-bias flash attention. The fork adds only per-layer visit counts for the hot store
-- rollback of recurrent (GDN) state by replay. The fork's snapshot ring and PrismML's raw-gate GDN fusion are dropped
-- an MoE expert cache of its own (`--moe-cache-mib`, `--moe-cache-fit`). It and the fork's hot store (`-ehs`) exclude each other; pick one. `PLAN-moe-cache-merge.md` compares them
-- the web UI moved to `ui/apps/chat`; the fork's UI changes moved with it
+- **hot experts** (`-ehs -1`). One slot is one expert in each layer, 74 MiB with UD-Q4_K_S
+- **K/V slots**, 160 MiB: the KV rows used last. Qwen4's sparse attention picks at most about 2,300 rows per token however long the chat is, and most of them are those of the step before
+- **a small index** of the chat that the attention searches at each step, 68 MiB at 100k tokens
+
+So a long chat takes almost no VRAM away from the experts. RTX 3060 laptop, ms per step with MTP (a step is about 2 tokens):
+
+| tokens in the chat | this fork | KV cache in VRAM (`LLAMA_KV_SLOTS=0`) | expert slots, this fork / KV in VRAM |
+|---|---|---|---|
+| 4k | 51 | 52 | 34 / 28 |
+| 16k | 53 | 53 | 34 / 24 |
+| 48k | 58 | 62 | 32 / 12 |
+| 100k | 66 | 87 | 30 / 0 |
+
+A new chat runs at 37-43 tokens/s, long prompts are read at 650-740 tokens/s. The launch line, without the paths and ports of this machine:
+
+```sh
+llama-server -m Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf --mmproj mmproj-F16.gguf \
+    --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
+    -c 4096 --ctx-max 262144 --flash-attn on -np 1 --jinja --reasoning-format deepseek --reasoning-preserve \
+    -ehs -1 -fitt 256 --expert-heat-decay 0.995 -b 8192 -ub 4096 -ubg 512 -epf 2 \
+    --spec-type draft-mtp --spec-draft-n-max 3 --spec-policy default \
+    --mmproj-weights-host --mmproj-compute-lazy --mtmd-pack --image-max-tokens 4096 \
+    --ctx-checkpoints 8 --checkpoint-min-step 128 --rep-skip-tool-calls --loop-guard reflect --gpu-lease-weights
+```
+
+| What | Notes |
+|---|---|
+| the KV cache is in pinned RAM from the start, and the GPU reads and writes its rows there itself | on by itself if experts are in RAM, with flash attention, one KV stream (`-np 1` or a unified cache) and an F16 or F32 cache. **It takes 20 KiB of RAM per token**, 1.9 GiB at 100k. `PLAN-qwen4-kv-hot-slots.md` |
+| K/V slots | `LLAMA_KV_SLOTS=N` rows per layer (default 8192), `0` = the KV cache in VRAM as before. They make way for long prompts, images and the GPU lease |
+| the index keeps one key per 4 tokens in VRAM, the raw keys stay with the KV cache | 541 -> 68 MiB at 100k tokens. `PLAN-qwen4-vram-priority.md` section 12 |
+| prompts on cards without tensor cores (`GGML_CUDA_NO_MMA`, the 1660 Ti) read row lists, not the whole cache | the laptop as a stand-in for the 1660 Ti, 12k tokens on top of 77k: 192 -> 568 tokens/s. `LLAMA_KV_ROWS_DISABLE=1` turns it off. `PLAN-qwen4-vram-priority.md` section 9 |
+| without pinned memory | `LLAMA_KV_PINNED=0 --kv-cpu-layers 99`: the CPU copies the rows, about 10% slower than pinned, without the slots |
+| `--ctx-max` for the indexer cache, `--mtmd-pack` with text as token ids, n-gram table files read on demand | |
+
+After each reply the log says how it went:
+
+```
+hot store =         30 expert slots or FFN weights now, n_ctx = 10240
+ KV slots =       98.2 % of the attended rows were in VRAM, 115 MiB came from host memory since the last request
+```
 
 ### MoE models with the experts in RAM (the hot store)
 
@@ -28,7 +63,7 @@ The routed experts stay in host memory (mmap). The hottest ones live in VRAM slo
 
 | What | Flags | Notes |
 |---|---|---|
-| hot store size, fitted to free VRAM with `-ehs -1` | `-ehs N`, `--ecf`, `-fitt MiB` | |
+| hot store size, fitted to free VRAM with `-ehs -1` | `-ehs N`, `--ecf`, `-fitt MiB` | a fitted store also grows later, up to what the card really has free less `-fitt`. On Windows that is more than the driver's budget (5.1 of 6 GB): 24 -> 34 slots with Qwen4. What Windows refuses to hand out (~280 MiB) is measured at load and comes on top of `-fitt`. A slot is as large as the model file makes it: 74 MiB with Qwen4 UD-Q4_K_S, 55 MiB with Qwen3.6 UD-Q3_K_M |
 | how fast the heat forgets, and how often the slots re-sync | `--expert-heat-decay`, `--expert-sync N`, `--expert-hyst`, `--expert-dwell`, `--expert-heat-defer`, `--expert-heat-log-period` | Inkling: decay 0.98. Swaps run on a background thread |
 | slots pooled across layers by visits per token (looped models get more for their repeated layers) | `--expert-pool auto\|layer\|shared` | `PLAN-inkling2-mini.md` 13, `PLAN-expert-shared-pool.md` |
 | tier path: batches up to N tokens use the hot slots; larger ones upload whole expert tensors (op offload) | `--expert-tier-max-tokens N`, `--op-offload-min-batch N` (128 with the hot store) | `PLAN-ngram-mod-expert-cache.md`, `PLAN-qwen36-35b-moe.md` |
@@ -39,7 +74,7 @@ The routed experts stay in host memory (mmap). The hottest ones live in VRAM slo
 | CPU cold-expert op (`GGML_OP_MUL_MAT_ID_COLD`), NVFP4 kernel that decodes a weight row once for two tokens (AVX-512 VBMI + VNNI, AVX2 otherwise), fused CPU SiTU, host pages prefaulted at load | | `PLAN-nvfp4-cpu-kernel.md` |
 | **weight streaming** for dense models that do not fit: some layers' weights are uploaded each step behind compute, some run on the CPU, and `auto` moves the split as the context grows | `--stream-weights N\|auto` | Ternary Bonsai 2.5 27B, 1.2-1.7x up to 16K context. `PLAN-ternary-bonsai-27b.md` 19 |
 
-Experiments measured and dropped (reports kept): L3 prefetch of the next layer's experts (`PLAN-l3-prefetch.md`), a host-flag doorbell / pre-queue (`PLAN-host-overhead.md` 7), one graph per token with spin nodes (`PLAN-open-threads-t2.md` 4), an L2 prefetch from SMT siblings and pinning the cold-op threads (`PLAN-open-threads-t3.md`), a shared slot pool against upstream's cache layout (`PLAN-moe-cache-merge.md`). Open work: `PLAN-open-threads.md`, `PLAN-microbatch.md`.
+Experiments measured and dropped (reports kept): L3 prefetch of the next layer's experts (`PLAN-l3-prefetch.md`), a host-flag doorbell / pre-queue (`PLAN-host-overhead.md` 7), one graph per token with spin nodes (`PLAN-open-threads-t2.md` 4), an L2 prefetch from SMT siblings and pinning the cold-op threads (`PLAN-open-threads-t3.md`), a shared slot pool against upstream's cache layout (`PLAN-moe-cache-merge.md`). Upstream has an MoE expert cache of its own (`--moe-cache-mib`, `--moe-cache-fit`): it and the hot store exclude each other. Open work: `PLAN-open-threads.md`, `PLAN-microbatch.md`.
 
 ### Context and KV cache
 
@@ -48,10 +83,7 @@ Experiments measured and dropped (reports kept): L3 prefetch of the next layer's
 | KV cache that grows with the conversation, and shrinks back between requests | `--ctx-max N`, `--ctx-grow-factor`, `--ctx-grow-headroom` | start small with `-c 512`, grow up to `--ctx-max` |
 | recurrent and hybrid models: state cells made per sequence on demand, not for every sequence id at load | | needed by hydra heads; `PLAN-parallel-pages.md` |
 | a per-request context budget, so an agent keeps room to wrap up | `--ctx-limit N`, request field `n_ctx_limit` | stop type `ctx_limit` |
-| KV of the first N layers in host memory | `--kv-cpu-layers N` | `PLAN-kv-host-streaming.md` |
-| Qwen4: with that KV in host memory the GPU reads only the rows that sparse attention picked | on by itself; `--kv-cpu-layers 99` keeps all of it there and gives the VRAM to hot experts | simulated 1660 Ti at 77k tokens: 65-68 ms per step, 87-92 with the KV in VRAM, 278 with the whole KV copied. `LLAMA_KV_PINNED=0` does it without pinning the KV: 71-76. `PLAN-qwen4-vram-priority.md` section 8 |
-| Qwen4 with experts in host memory: the KV cache is in host memory too, the GPU keeps the rows used last (K/V slots) and gives the rest of the VRAM to hot experts | on by itself; `LLAMA_KV_SLOTS=N` rows per layer (8192), `0` = KV in VRAM as before. Needs 20 KiB of pinned RAM per token | RTX 3060 laptop, ms per step against KV in VRAM: 51 / 52 at 4k, 58 / 62 at 48k, 66 / 87 at 100k tokens. `PLAN-qwen4-kv-hot-slots.md` |
-| Qwen4 and Qwen3.5 MoE prompts on cards without tensor cores (`GGML_CUDA_NO_MMA`): attention reads row lists, not the whole cache | on by itself; `LLAMA_KV_ROWS_DISABLE=1` turns it off | simulated 1660 Ti, 12k tokens on top of 77k: 192 -> 568 t/s. `PLAN-qwen4-vram-priority.md` section 9 |
+| KV of the first N layers in host memory | `--kv-cpu-layers N` | Qwen4 does this for all layers by itself, see above. `PLAN-kv-host-streaming.md` |
 | KV layers spill to host memory when growth does not fit in VRAM, and come back when idle | `--kv-spill-margin` | placement uses real free VRAM (NVML), not the WDDM budget |
 | SWA cache sized for the current ubatch and for the sequences that hold state | | `PLAN-inkling2-mini.md` 13, 17 |
 | CPU flash attention decode for quantized KV, grouped by query head, AVX-512 VNNI for q8_0 | | |
@@ -68,7 +100,8 @@ On a 6 GB card the hot store fills what is free, so every other allocation can m
 | the large ubatch's compute buffers are freed when the ubatch shrinks, so the hot store grows back after a prompt | with `-ubg` |
 | the CUDA scratch pool is mapped between steps, with 64 MiB kept free before a prompt batch; hot slots pay for it. Only when the MTP draft has no room for its scratch at all does the target give up its large ubatch | giving it up for spare room halved the target's ubatch for the rest of a long prompt |
 | the MTP draft reserves its buffers for image rows too, and a graph that still does not fit frees VRAM and is built again | Qwen3.5, Qwen3.5 MoE and Qwen4. It was "failed to process mtmd chunk" after an image encode. Tested on the laptop, not yet on the home server |
-| KV caches that a growth or an image encode moved to host memory come back when a generation starts, the main one first, before the hot store takes the VRAM. While one is out, the compute buffers shrink below `-ubg` to the size of a generation step | with less VRAM simulated on the laptop, Qwen4 35B after an 81k prompt with an image: 7-10 -> 15-19 tokens/s. `LLAMA_UBATCH_STEP=0` turns the small buffers off. `PLAN-qwen4-vram-priority.md` |
+| KV caches that a growth or an image encode moved to host memory come back when a generation starts, the main one first, before the hot store takes the VRAM. While one is out, or if it is in host memory for good, the compute buffers shrink below `-ubg` to the size of a generation step | with less VRAM simulated on the laptop, Qwen4 35B after an 81k prompt with an image: 7-10 -> 15-19 tokens/s with the KV cache in VRAM (`LLAMA_KV_SLOTS=0`). The K/V slots come back the same way. `LLAMA_UBATCH_STEP=0` turns the small buffers off. `PLAN-qwen4-vram-priority.md` |
+| a KV cache that grows halves the prompt's ubatch, down to `-ubg`, before it gives up | two long prompts with almost no reply between them were refused with "exceeds the available context size", at 100k tokens on a 6 GB card |
 | a CUDA graph whose executable does not fit runs node by node, one hot slot is given back and the graphs are tried again; the device launcher turns itself off after an out of memory | |
 
 Env switches that force these paths for a test: `GGML_CUDA_GRAPH_FAKE_OOM=N`, `GGML_CUDA_GRAPH_FAKE_OOM_ONE=N`, `LLAMA_DEBUG_GRAPH_FAKE_OOM=N`, `LLAMA_DEBUG_VRAM_HOG_MIB=N`.
@@ -94,14 +127,13 @@ Env switches that force these paths for a test: `GGML_CUDA_GRAPH_FAKE_OOM=N`, `G
 
 ### Images (mmproj)
 
-Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below are rebuilt on upstream's new encoder code.
-
 | What | Flags | Notes |
 |---|---|---|
 | encoder weights in host memory, compute buffers only while encoding | `--mmproj-weights-host`, `--mmproj-compute-lazy` | `PLAN-mmproj-lazy-vram.md` |
 | an image encode borrows the KV cache's VRAM and gives it back; fails the request, not the server, when it does not fit | `--mmproj-vram-reserve`, `--mmproj-cpu-fallback` | `PLAN-adaptive-mmproj.md` |
 | a run of images encoded in one go and decoded with the text between them as one batch | `--mtmd-pack` | page images ~2x, thumbnails ~3.9x, Qwen4 1.55x; `PLAN-image-prefill.md` |
 | vision heads of 72 padded to 80 so flash attention takes the MMA path | | `PLAN-image-prefill.md` |
+| video and webp input also with an ffmpeg older than 5.1, or a git build of it | `--video-ffmpeg-dir DIR` | |
 
 ### Sampling and loops
 
@@ -118,7 +150,7 @@ Upstream folded `clip.cpp` into `mtmd` in this sync; the fork's features below a
 |---|---|---|
 | pause, resume and interject a running reply; lend the server's VRAM to another program for a while (grant, renew, release, expiry) and take it back, the model's fixed weights too if asked (see below) | `POST /v1/chat/completions/control`, `GET`/`POST /gpu/lease`, `POST`/`DELETE /gpu/lease/<id>`, `--gpu-lease-weights` | the CUDA pool can report, reserve and trim its memory. `PLAN-gpu-lease.md` |
 | who uses the server now, and who waits; the web UI shows it as a chip and in the reply that waits | `GET /activity`, request header `X-Client-Name` | works while the main loop is held up, never shows prompts. `PLAN-busy-indicator.md` |
-| free VRAM read from NVML, and a learned "keep free" amount after the Windows driver first refuses an allocation | | WDDM refuses allocations with ~350 MiB still free |
+| free VRAM read from NVML, less what the Windows driver refuses to hand out (measured at load with `-ehs -1`, else learned from the first refusal) | | WDDM refuses allocations with ~280-350 MiB still free |
 
 **Lending the weights too.** A normal lease moves out the large compute buffers, the hot store and the KV cache. The rest of the model's weights stay on the card unless both sides opt in: start the server with `--gpu-lease-weights`, and put `"weights": true` in the request:
 
@@ -137,11 +169,12 @@ curl -X DELETE http://localhost:8080/gpu/lease/<id>   # the "lease" value of the
 
 ### Models this fork adds or extends
 
-- **Ternary Bonsai 27B / 2.5 27B**: PQ2_0 (fork-only group-128 Q2_0) and faster PTQ1_0 kernels on the CPU (AVX-512, 4 rows x 1-4 columns) and on NVIDIA (planar mat-vec, MMQ loader), `examples/ternary-repack` (lossless PTQ1_0 to Q4_0 or PQ2_0), and `--stream-weights auto`. `PLAN-ternary-bonsai-27b.md`.
-- **Qwen4-35B-A3B** (`qwen4exp`): `--ctx-max` for its indexer cache, `--mtmd-pack` with text as token ids, n-gram table files read on demand. **Gemma 4 26B-A4B**: MTP drafter fixes for a shared KV cache that grows. `PLAN-gemma4-26b.md`.
+- **Qwen4-35B-A3B** (`qwen4exp`): see [above](#qwen4-35b-a3b-the-daily-driver).
+- **Gemma 4 26B-A4B**: MTP drafter fixes for a shared KV cache that grows. `PLAN-gemma4-26b.md`.
 - **Inkling 2 Mini**: upstream's model, with the hot store, the fetch lane and the thinking switch above. `PLAN-inkling2-mini.md` (written for the fork's earlier port).
 - **LFM3-VL**: graph-expand and `ssm_conv` (k = 7) fixes; templates `LFM3*.jinja`.
 - **Qwen3.5-4B / Qwen3.6-27B / Qwen3.6-35B-A3B**: tuning plans `PLAN-qwen35-4b*.md`, `PLAN-qwen36-27b.md`, `PLAN-qwen36-35b-moe.md`.
+- **Ternary Bonsai 27B / 2.5 27B**: see [below](#bonsai-models-and-the-prismml-formats).
 
 ### Web UI (`ui/apps/chat`)
 
@@ -172,22 +205,11 @@ curl -X DELETE http://localhost:8080/gpu/lease/<id>   # the "lease" value of the
 - Before an upstream sync, and before adding fork code to a file upstream owns, read `FORK-SYNC.md`: where the merge work comes from and how to keep it small.
 - For agents: read `AGENTS.md` first (ASCII only, short plain comments, no commits or pushes without Kyle's OK for each one). Work in a git worktree, not in `I:\Kyle_Shepherd\opt-llama` (Kyle's server runs from its `build-cuda`). Tools and benchmark scripts live in `I:\Kyle_Shepherd\toolbag`, not in this repo. On the shared laptop, hold `toolbag/bench/inkling2/with_gpu_lock.sh` for every build and GPU run, and A/B in one process (`ab_inproc.sh`): per-process runs swing too much under the power limit.
 
----
+### Bonsai models and the PrismML formats
 
-> [!IMPORTANT]
-> **This is the PrismML fork of llama.cpp**, the main line behind the [Bonsai](https://huggingface.co/collections/prism-ml/bonsai) models (branch `prism`, developed as `prism-v7`). It tracks current mainline llama.cpp and adds the fork's low-bit formats and runtime features on top.
->
-> **New here? Start with the [Bonsai-demo](https://github.com/PrismML-Eng/Bonsai-demo) repo.** It downloads the right models and the correct prebuilt binaries for your hardware/backend automatically.
->
-> **Which ternary model file to use:**
->
-> - `*-PQ2_0.gguf` (fork group-128, ggml id 142): preferred on Metal, CUDA, HIP and CPU. About 6% smaller than group-64.
-> - `*-Q2_0_g64.gguf` / 27B `*-Q2_g64.gguf` (official group-64, ggml id 42): runs on every backend here AND on mainline llama.cpp. If unsure, use this. Newer model releases name this file plain `*-Q2_0.gguf`.
-> - `*-Q2_0.gguf` on OLDER model repos is the **deprecated legacy format** (group 128 stored as id 42). It does not load on these builds; the error tells you which file to get instead. If you must run it, use the frozen [`prism-v5`](https://github.com/PrismML-Eng/llama.cpp/tree/prism-v5) line and its final release [`prism-b9601`](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b9601-68faa14).
->
-> **Speculative decoding (dspark)** is supported via mainline's draft-dspark plus fork patches. Drafters published for older model releases need a one-time conversion with `gguf-dspark-to-dflash` (see [SPECULATIVE.md](https://github.com/PrismML-Eng/Bonsai-demo/blob/main/SPECULATIVE.md) in Bonsai-demo); newer releases ship ready-to-use drafters.
->
-> Do NOT build from `prism-v6` (stale mid-migration snapshot) and do NOT mix this fork's `ggml-*` libraries with a stock llama.cpp build.
+From [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp), branch `prism` (prism-v7): the low-bit formats Q1_0, PQ2_0 and PTQ1_0 (upstream has PTQ1_0 too by now) with CPU, CUDA, HIP and Metal kernels, the Hadamard weight fold, K-cache mean centering (`--kv-mean-center`, `tools/kv-mean-center`) and dspark drafter fixes. This fork adds faster PQ2_0 and PTQ1_0 kernels on the CPU (AVX-512, 4 rows x 1-4 columns) and on NVIDIA (planar mat-vec, MMQ loader), `examples/ternary-repack` (lossless PTQ1_0 to Q4_0 or PQ2_0), and `--stream-weights auto`. `PLAN-ternary-bonsai-27b.md`.
+
+Which ternary file to use: `*-PQ2_0.gguf` is the smallest, but only builds with PrismML's formats load it. `*-Q2_0_g64.gguf` (27B: `*-Q2_g64.gguf`, newer releases plain `*-Q2_0.gguf`) also runs on upstream. A `*-Q2_0.gguf` from an older model repo is a format that no longer loads; the error names the file to get instead. Downloads and drafters: [Bonsai-demo](https://github.com/PrismML-Eng/Bonsai-demo). Do not mix this fork's `ggml-*` libraries with those of a stock build.
 
 ---
 
