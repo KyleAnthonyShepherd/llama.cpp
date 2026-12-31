@@ -214,3 +214,71 @@ static void ggml_cuda_internal_kv_slots(ggml_backend_cuda_context & ctx, ggml_te
     kv_slots_gather<<<std::min(n, KV_GATHER_BLOCKS), std::min(2*width, 128), 0, ctx.stream()>>>((const int4 *) kv[0], (const int4 *) kv[1], rows,
         plan.get(), bank, (int4 *) dst->data, (int32_t *) (tags + n_slots), width, n, n_kv);
 }
+
+// new rows of a cache, which may be in pinned host memory, see ggml_compute_forward_kv_store_rows
+// a step on the CPU for it means that the GPU stops twice in each attention layer. 16 bytes per write: the bus likes no less
+template <typename T>
+static __global__ void kv_store_rows(char * __restrict__ kv, const char * __restrict__ rows, const int64_t * __restrict__ idxs,
+        const int64_t ne0, const int64_t n_rows, const int64_t n_cells, const size_t nb_kv, const size_t nb_rows) {
+    constexpr int n_vec = sizeof(int4)/sizeof(T);
+
+    for (int64_t i = blockIdx.x; i < n_rows; i += gridDim.x) {
+        const int64_t cell = idxs[i];
+        if (cell < 0 || cell >= n_cells) {
+            continue;
+        }
+
+        const float * in  = (const float *) (rows + i*nb_rows);
+        int4        * out = (int4 *) (kv + cell*nb_kv);
+        for (int64_t j = threadIdx.x; j < ne0/n_vec; j += blockDim.x) {
+            union { T x[n_vec]; int4 v; } val;
+            for (int c = 0; c < n_vec; ++c) {
+                if constexpr (std::is_same_v<T, half>) {
+                    val.x[c] = __float2half_rn(in[j*n_vec + c]);
+                } else {
+                    val.x[c] = in[j*n_vec + c];
+                }
+            }
+            out[j] = val.v;
+        }
+    }
+}
+
+static bool ggml_cuda_internal_kv_store_supported(const ggml_tensor * op) {
+    const ggml_tensor * kv   = op->src[0];
+    const ggml_tensor * rows = op->src[1];
+    const ggml_tensor * idxs = op->src[2];
+
+    if (!kv || !rows || !idxs || (kv->type != GGML_TYPE_F16 && kv->type != GGML_TYPE_F32) || rows->type != GGML_TYPE_F32 || idxs->type != GGML_TYPE_I64 ||
+            rows->ne[0] != kv->ne[0] || rows->ne[1] != idxs->ne[0] || kv->ne[2] != 1 || kv->ne[3] != 1 || rows->ne[2] != 1 || rows->ne[3] != 1 ||
+            rows->nb[0] != sizeof(float) || !ggml_is_contiguous(kv) || kv->nb[1] % sizeof(int4) != 0) {
+        return false;
+    }
+
+    const ggml_backend_buffer_t buf = kv->view_src ? kv->view_src->buffer : kv->buffer;
+    return buf == nullptr || !ggml_backend_buffer_is_host(buf) || ggml_cuda_host_dev_ptr(kv->data, ggml_nbytes(kv)) != nullptr;
+}
+
+static void ggml_cuda_internal_kv_store(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * kv   = dst->src[0];
+    const ggml_tensor * rows = dst->src[1];
+    const ggml_tensor * idxs = dst->src[2];
+
+    const ggml_backend_buffer_t buf = kv->view_src ? kv->view_src->buffer : kv->buffer;
+    void * data = ggml_backend_buffer_is_host(buf) ? ggml_cuda_host_dev_ptr(kv->data, ggml_nbytes(kv)) : kv->data;
+    GGML_ASSERT(data != nullptr);
+
+    const int n_blocks  = (int) std::min<int64_t>(rows->ne[1], KV_GATHER_BLOCKS);
+    const int n_threads = (int) std::min<int64_t>(kv->nb[1]/sizeof(int4), 128);
+
+    const auto run = [&](auto type) {
+        using T = decltype(type);
+        kv_store_rows<T><<<n_blocks, n_threads, 0, ctx.stream()>>>((char *) data, (const char *) rows->data, (const int64_t *) idxs->data,
+            kv->ne[0], rows->ne[1], kv->ne[1], kv->nb[1], rows->nb[1]);
+    };
+    if (kv->type == GGML_TYPE_F16) {
+        run(half{});
+    } else {
+        run(float{});
+    }
+}

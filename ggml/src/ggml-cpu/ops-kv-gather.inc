@@ -92,3 +92,32 @@ static void ggml_compute_forward_kv_gather_slots(const ggml_compute_params * par
         }
     }
 }
+
+// fork: internal op "ggml_internal_kv_store_rows", as ggml_set_rows into a cache that may be in host memory, but the
+// result is not the cache: so the scheduler can leave the node on the device, which writes the rows over the bus itself
+//
+// src[0]: [n, n_cells] the cache, written in place
+// src[1]: F32 [n, n_rows] the new rows
+// src[2]: I64 [n_rows] their cells
+// dst:    I32 [1], no meaning
+static void ggml_compute_forward_kv_store_rows(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * kv   = dst->src[0];
+    const ggml_tensor * rows = dst->src[1];
+    const ggml_tensor * idxs = dst->src[2];
+
+    GGML_ASSERT(rows->type == GGML_TYPE_F32 && idxs->type == GGML_TYPE_I64 && (kv->type == GGML_TYPE_F16 || kv->type == GGML_TYPE_F32));
+    GGML_ASSERT(rows->ne[0] == kv->ne[0] && rows->ne[1] == idxs->ne[0]);
+
+    for (int64_t i = params->ith; i < rows->ne[1]; i += params->nth) {
+        const int64_t cell = ((const int64_t *) idxs->data)[i];
+        GGML_ASSERT(cell >= 0 && cell < kv->ne[1]);
+
+        const float * in  = (const float *) ((const char *) rows->data + i*rows->nb[1]);
+        char        * out = (char *) kv->data + cell*kv->nb[1];
+        if (kv->type == GGML_TYPE_F16) {
+            ggml_cpu_fp32_to_fp16(in, (ggml_fp16_t *) out, kv->ne[0]);
+        } else {
+            memcpy(out, in, kv->nb[1]);
+        }
+    }
+}

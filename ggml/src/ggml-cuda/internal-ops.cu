@@ -1099,6 +1099,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
     { "ggml_internal_kv_gather_rows", ggml_cuda_internal_kv_gather_supported,  ggml_cuda_internal_kv_gather    }, // fork
     { "ggml_internal_kv_gather_slots", ggml_cuda_internal_kv_slots_supported,  ggml_cuda_internal_kv_slots     }, // fork
+    { "ggml_internal_kv_store_rows",  ggml_cuda_internal_kv_store_supported,   ggml_cuda_internal_kv_store     }, // fork
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

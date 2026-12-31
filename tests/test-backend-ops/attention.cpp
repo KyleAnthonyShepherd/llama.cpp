@@ -1,5 +1,6 @@
 #include "common.h"
 
+#include <numeric>
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -1195,6 +1196,74 @@ struct test_kv_gather_rows : public test_case {
     }
 };
 
+// fork: GGML_OP_CUSTOM "ggml_internal_kv_store_rows", new rows of a cache, then the cache is read
+struct test_kv_store_rows : public test_case {
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ggml_internal_kv_store_rows";
+    }
+
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   n_kv;
+    const int64_t   n_rows;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, n_embd, n_kv, n_rows);
+    }
+
+    double max_nmse_err() override { return 0.0; }
+
+    test_kv_store_rows(ggml_type type, int64_t n_embd, int64_t n_kv, int64_t n_rows) : type(type), n_embd(n_embd), n_kv(n_kv), n_rows(n_rows) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * kv = ggml_new_tensor_2d(ctx, type, n_embd, n_kv);
+        ggml_set_name(kv, "kv");
+        ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_rows);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_rows);
+        ggml_set_name(idxs, "idxs");
+        ggml_tensor * list = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
+        ggml_set_name(list, "list");
+
+        ggml_tensor * args[] = { kv, rows, idxs };
+        ggml_tensor * store = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_kv_store_rows"));
+        // its result has no meaning
+        store = ggml_scale(ctx, ggml_cast(ctx, store, GGML_TYPE_F32), 0.0f);
+        ggml_set_name(store, "store");
+
+        // the last source is there for the order
+        ggml_tensor * args_read[] = { ggml_view_3d(ctx, kv, n_embd, 1, n_kv, kv->nb[1], kv->nb[1], 0), list, store };
+        ggml_tensor * out = ggml_custom_4d(ctx, type, n_embd, 1, n_kv, 1, args_read, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_kv_gather_rows"));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    // only the cache counts
+    bool run_whole_graph() override { return true; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I64) {
+                std::vector<int64_t> data(n_kv);
+                std::iota(data.begin(), data.end(), 0);
+                std::shuffle(data.begin(), data.end(), rng);
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (std::string(t->name) == "list") {
+                std::vector<int32_t> data(n_kv);
+                std::iota(data.begin(), data.end(), 0);
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // fork: GGML_OP_CUSTOM "ggml_internal_kv_gather_slots", a few steps in a row over one bank: the first fills it, then some
 // cells get new rows, the last step has a new epoch if asked for. The CPU does not use the bank, so a stale row is an error
 struct test_kv_gather_slots : public test_case {
@@ -1450,6 +1519,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_kv_gather_slots(type, 128,  300, 1000, 1024, 32, false)); // all cells fit, many are listed twice
         test_cases.emplace_back(new test_kv_gather_slots(type, 128, 5000, 1000,   32, 64, false)); // one set
         test_cases.emplace_back(new test_kv_gather_slots(type, 128, 5000, 3000,  608, 64, true));  // not a power of 2
+        test_cases.emplace_back(new test_kv_store_rows(type, 512, 3000,    1));
+        test_cases.emplace_back(new test_kv_store_rows(type, 128, 3000,   32));
+        test_cases.emplace_back(new test_kv_store_rows(type, 512, 3000, 2000));
     }
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {

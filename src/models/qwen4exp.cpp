@@ -1322,6 +1322,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_kv_gather(ggml_tensor * kv, ggm
     return res;
 }
 
+// fork: set_rows (what cpy_k and cpy_v return) as an op that the device runs also if the cache is in host memory
+// only for graphs that read the cache in place too: the scheduler takes its copies of a cache before the split runs
+ggml_tensor * llama_model_qwen4exp::graph::build_kv_store(ggml_tensor * set_rows, bool on_dev, int il) {
+    if (!on_dev || set_rows->op != GGML_OP_SET_ROWS) {
+        return set_rows;
+    }
+
+    ggml_tensor * args[] = { set_rows->src[2], set_rows->src[0], set_rows->src[1] }; // the cache, the rows, their cells
+    ggml_tensor * res = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_kv_store_rows"));
+
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) == model.dev_layer(il) && ggml_backend_supports_op(backend, res)) {
+            ggml_backend_sched_set_tensor_backend(sched, res, backend);
+            cb(res, "qsa_kv_store", il);
+            return res;
+        }
+    }
+    return set_rows;
+}
+
 // fork: the same rows of K and V, those that the device has in its slots do not cross the bus
 // false if there are no slots, or if no backend of this graph has the op
 bool llama_model_qwen4exp::graph::build_kv_slots(
@@ -1406,10 +1427,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        // fork: with K/V slots the device reads and writes the cache in host memory itself, the raw indexer keys (k_store) too
+        const bool on_dev = inp_kpool->gather && mctx_cur->get_slots(il).bank;
+
+        ggml_build_forward_expand(gf, build_kv_store(mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il), on_dev, il));
+        ggml_build_forward_expand(gf, build_kv_store(mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il), on_dev, il));
         if (k_store) {
-            ggml_build_forward_expand(gf, k_store); // fork: the raw indexer keys, in the same split
+            ggml_build_forward_expand(gf, build_kv_store(k_store, on_dev, il));
         }
     }
 

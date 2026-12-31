@@ -3301,6 +3301,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * build_kv_gather(ggml_tensor * kv, ggml_tensor * rows, int il); // fork
 
         // fork: see llama-kv-cache-slots.inc
+        ggml_tensor * build_kv_store(ggml_tensor * set_rows, bool on_dev, int il);
         bool build_kv_slots(llm_graph_input_kpool * inp_kpool, ggml_tensor * bank, ggml_tensor * tags,
                 ggml_tensor ** k, ggml_tensor ** v, ggml_tensor * rows, int il);
 

@@ -1595,7 +1595,8 @@ static struct ggml_tensor * ggml_backend_sched_kv_gather(struct ggml_tensor * t)
 static bool ggml_backend_sched_reads_in_place(struct ggml_tensor * node, int j) {
     const char * id = ggml_internal_op_id(node);
     const bool slots = id != NULL && strcmp(id, "ggml_internal_kv_gather_slots") == 0; // K and V
-    if (j > (slots ? 1 : 0) || (!slots && ggml_backend_sched_kv_gather(node) != node)) {
+    const bool store = id != NULL && strcmp(id, "ggml_internal_kv_store_rows") == 0;   // written in place
+    if (j > (slots ? 1 : 0) || (!slots && !store && ggml_backend_sched_kv_gather(node) != node)) {
         return false;
     }
     const struct ggml_tensor * src = node->src[j]->view_src ? node->src[j]->view_src : node->src[j];
