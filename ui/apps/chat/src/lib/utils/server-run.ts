@@ -96,6 +96,10 @@ export class LostToolCallError extends Error {
 const isConnectionError = (error: unknown) =>
 	error instanceof TypeError || (error instanceof Error && error.cause instanceof TypeError);
 
+// sendOnce let go of the request; apiFetch wraps that too, so the name is on the cause
+const isLetGoError = (error: unknown) =>
+	isAbortError(error) || (error instanceof Error && isAbortError(error.cause));
+
 /**
  * Sends a tool call. In a run it is asked for again when the connection drops: the server runs it
  * once and keeps the result. Outside of one, `ask` is called once, as it would be without this.
@@ -134,7 +138,7 @@ export async function askTool<T>(
 			}
 
 			// sendOnce lets go of a request that was silent while the page was hidden
-			if (!isConnectionError(error) && !isAbortError(error)) throw error;
+			if (!isConnectionError(error) && !isLetGoError(error)) throw error;
 
 			// a server that is down answers nobody
 			if (attempt >= STREAM_RESUME_MAX_ATTEMPTS || (!wasSent && !wasAway())) {

@@ -125,6 +125,29 @@ describe('askTool', () => {
 		await expect(result).resolves.toBe('result');
 	});
 
+	it('asks again when apiFetch hands on the let-go request as a network error', async () => {
+		const ask = vi.fn(
+			(_: Record<string, string>, signal?: AbortSignal) =>
+				new Promise<string>((_resolve, reject) => {
+					signal?.addEventListener('abort', () =>
+						reject(
+							new Error('Failed to connect to server (The operation was aborted. )', {
+								cause: new DOMException('The operation was aborted. ', 'AbortError')
+							})
+						)
+					);
+				})
+		);
+		const result = askTool(call, ask);
+
+		page.show('hidden');
+		await vi.advanceTimersByTimeAsync(60_000);
+		ask.mockResolvedValue('result');
+		page.show('visible');
+		await expect(result).resolves.toBe('result');
+		expect(ask).toHaveBeenCalledTimes(2);
+	});
+
 	it('says that a result is lost when the server does not know the call', async () => {
 		const ask = vi.fn().mockRejectedValue(new ApiError('unknown run', 404));
 
